@@ -1,10 +1,10 @@
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import posix from 'node:path/posix';
-import { absoluteFile, git, repoRoot } from './git.mjs';
+import { absoluteFile, git, physicalPath, repoRoot } from './git.mjs';
 import { analyzeFile, isTest, supported } from './quality.mjs';
 import { comparePaths } from './tool-evidence.mjs';
-import { digest, get, logEvent, mergedPolicy, put, readPolicy, transaction } from './store.mjs';
+import { digest, get, logEvent, mergedPolicy, put, readPolicy, savePolicy, transaction } from './store.mjs';
 import { countReviewFindings } from './report.mjs';
 
 const maxFile = 512 * 1024;
@@ -186,13 +186,21 @@ export async function makeCheckpoint(db, options) {
     throw Error('Enter a task goal and acceptance criteria (up to 4,000 characters each).');
   }
   const root = repoRoot(options.root);
-  if (readPolicy(db).root !== root) throw Error('Choose this workspace before capturing its checkpoint.');
+  if (physicalPath(readPolicy(db).root) !== root) throw Error('Choose this workspace before capturing its checkpoint.');
   const {allowed, forbidden, maxFiles, maxDeps} = options.scope ?? {};
   const overrides = {allowed: allowed ?? [], forbidden: forbidden ?? [], maxFiles: maxFiles ?? 0, maxDeps: maxDeps ?? 1000};
   const scope = mergedPolicy({}, overrides);
   const {recovery, ...baseline} = await inspect(root, options.includeRecovery === true);
-  if (readPolicy(db).root !== root) throw Error('Workspace changed while taking the checkpoint.');
   transaction(db, () => {
+    const selected = readPolicy(db).root;
+    if (physicalPath(selected) !== root) throw Error('Workspace changed while taking the checkpoint.');
+    if (selected !== root) {
+      savePolicy(db, {root});
+      const sessions = get(db, 'managed-threads', []);
+      if (sessions.some((session) => session.root === selected)) {
+        put(db, 'managed-threads', sessions.map((session) => session.root === selected ? {...session, root} : session));
+      }
+    }
     put(db, 'checkpoint', {root, goal: options.goal.trim(), criteria: options.criteria.trim(), ...baseline});
     put(db, 'checkpoint-scope', scope);
     put(db, 'recovery', recovery ? {...recovery, at: baseline.at, head: baseline.head} : null);
@@ -205,7 +213,9 @@ export async function makeCheckpoint(db, options) {
   return baseline.at;
 }
 
-export function revision(root) {
+export function revision(directory) {
+  const root = physicalPath(directory);
+  if (!root) throw Error('The workspace is unavailable.');
   const {files, head, dirty, partial} = capture(root);
   return {key: digest(JSON.stringify([files, head, dirty])), partial};
 }
@@ -240,9 +250,10 @@ export async function checkWorkspace(db) {
   const policy = readPolicy(db);
   const baseline = get(db, 'checkpoint');
   const scope = get(db, 'checkpoint-scope');
-  if (!baseline || policy.root !== baseline.root) throw Error('Capture a checkpoint for the selected workspace first.');
-  const current = await inspect(baseline.root);
-  if (readPolicy(db).root !== baseline.root || get(db, 'checkpoint')?.at !== baseline.at) {
+  const root = physicalPath(baseline?.root);
+  if (!root || physicalPath(policy.root) !== root) throw Error('Capture a checkpoint for the selected workspace first.');
+  const current = await inspect(root);
+  if (physicalPath(readPolicy(db).root) !== root || get(db, 'checkpoint')?.at !== baseline.at) {
     throw Error('Checkpoint changed while scanning.');
   }
   const changed = sortUnique([...Object.keys(current.files), ...Object.keys(baseline.files)])

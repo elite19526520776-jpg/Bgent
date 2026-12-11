@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { extname } from 'node:path';
-import { absoluteFile, regularFile } from './git.mjs';
+import { absoluteFile, physicalPath, regularFile } from './git.mjs';
 import { digest, get, logEvent, put, readPolicy, transaction } from './store.mjs';
 
 const FILE_CAP = 64 * 1024;
@@ -198,8 +198,9 @@ export function grantTestException(db, id) {
     const policy = readPolicy(db);
     const details = event && JSON.parse(event.details);
     const now = Date.now();
-    if (!event || !event.fingerprint || !event.state || now - event.at > 10 * 60_000 ||
-      details.workspace !== digest(policy.root) || details.task !== (get(db, 'task-progress')?.at ?? null) ||
+    const root = physicalPath(policy.root);
+    if (!event || !root || !event.fingerprint || !event.state || now - event.at > 10 * 60_000 ||
+      details.workspace !== digest(root) || details.task !== (get(db, 'task-progress')?.at ?? null) ||
       !policy.authorizeTestIntegrity || policy.mode !== 'strict' || policy.paused) {
       throw Error('The test-integrity denial is no longer eligible for an exact retry approval.');
     }

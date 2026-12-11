@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { physicalPath } from './git.mjs';
 
 const defaults = {
   mode: 'observe', paused: false, authorizeRepeat: false, authorizeScope: false, authorizeTestIntegrity: false,
@@ -100,6 +101,7 @@ export function mergedPolicy(base, patch) {
 
 export function savePolicy(db, patch) {
   const next = mergedPolicy(readPolicy(db), patch);
+  if (Object.hasOwn(patch, 'root') && next.root) next.root = physicalPath(next.root) ?? next.root;
   put(db, 'policy', next);
   return next;
 }

@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
-import { delimiter, isAbsolute, join, relative, resolve, sep, extname, win32 } from 'node:path';
+import { lstatSync, realpathSync, statSync } from 'node:fs';
+import { delimiter, dirname, isAbsolute, join, relative, resolve, sep, extname, win32 } from 'node:path';
 
 export function locate(name) {
   const candidates = process.platform === 'win32' ? [name + '.exe', name] : [name];
@@ -39,7 +39,19 @@ export function git(cwd, args, {timeout = 3500, maxBuffer = 4_000_000} = {}) {
 }
 
 export function repoRoot(directory) {
-  return realpathSync(git(realpathSync(directory), ['rev-parse', '--show-toplevel']).trimEnd());
+  return realpathSync.native(git(realpathSync.native(directory), ['rev-parse', '--show-toplevel']).trimEnd());
+}
+
+export function physicalPath(path) {
+  if (!path) return null;
+  try { return realpathSync.native(path); } catch { return null; }
+}
+
+export function sameWorkspacePath(left, right) {
+  if (!left || !right) return false;
+  if (left === right) return true;
+  const physical = physicalPath(left);
+  return physical !== null && physical === physicalPath(right);
 }
 
 export function inside(root, target) {
@@ -50,19 +62,35 @@ export function inside(root, target) {
 export function absoluteFile(root, cwd, candidate) {
   if (typeof candidate !== 'string' || !candidate || candidate.length > 4096 ||
     /[\x00-\x1f]/.test(candidate) || /^\\\\[?.]\\/.test(candidate) ||
-    (process.platform !== 'win32' && win32.isAbsolute(candidate))) return null;
-  const target = resolve(cwd, candidate);
-  if (!inside(root, target) || target === root) return null;
-  let current = target;
-  while (!existsSync(current) && current !== root) current = resolve(current, '..');
-  try {
-    const resolved = realpathSync(current);
-    if (!inside(root, resolved)) return null;
-    const canonical = resolve(resolved, relative(current, target));
-    return {target, path: relative(root, target).split(sep).join('/'), canonicalPath: relative(root, canonical).split(sep).join('/')};
-  } catch {
-    return null;
+    (!isAbsolute(candidate) && win32.isAbsolute(candidate)) || (sep === '/' && candidate.startsWith('//'))) return null;
+  let target = resolve(cwd, candidate);
+  if (!inside(root, target)) {
+    if (!isAbsolute(candidate) || target.startsWith('\\\\') || candidate.split(sep === '/' ? '/' : /[\\/]/).includes('..')) return null;
+    // Accept an alternate spelling of the workspace root, such as macOS /var.
+    // A link directly to a file or subdirectory does not establish that root.
+    for (let parent = dirname(target); parent !== dirname(parent); parent = dirname(parent)) {
+      if (physicalPath(parent) !== root) continue;
+      target = resolve(root, relative(parent, target));
+      break;
+    }
+    if (!inside(root, target)) return null;
   }
+  const path = relative(root, target);
+  if (!path) return null;
+  let current = target;
+  while (true) {
+    try {
+      lstatSync(current);
+      break;
+    } catch (error) {
+      if (error.code !== 'ENOENT' || current === root) return null;
+      current = dirname(current);
+    }
+  }
+  const resolved = physicalPath(current);
+  if (!resolved || !inside(root, resolved)) return null;
+  const canonical = resolve(resolved, relative(current, target));
+  return {target, path: path.split(sep).join('/'), canonicalPath: relative(root, canonical).split(sep).join('/')};
 }
 
 export function regularFile(root, cwd, candidate, maxBytes) {

@@ -1,7 +1,7 @@
-import { readFileSync, realpathSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { comparePaths, editPaths, errorFingerprint, operation, readTextDigest, toolResult, workspaceFingerprint } from './tool-evidence.mjs';
 import { inspectTestPatch, useTestException } from './patch-guard.mjs';
-import { absoluteFile, inside } from './git.mjs';
+import { absoluteFile, inside, physicalPath } from './git.mjs';
 import { identityField, normalizeHook } from './agents.mjs';
 import { digest, get, logEvent, put, readPolicy, transaction } from './store.mjs';
 
@@ -53,13 +53,9 @@ export function processHook(db, payload, installId = '', agent = 'codex') {
   const event = value?.hook_event_name;
   if (!HOOK_EVENTS.includes(event) || typeof value.cwd !== 'string' || !value.session_id) return {};
   const policy = readPolicy(db);
-  let cwd;
-  let root;
-  try {
-    cwd = realpathSync(value.cwd);
-    root = policy.root ? realpathSync(policy.root) : null;
-  } catch { return {}; }
-  if (!root || !inside(root, cwd)) return {};
+  const cwd = physicalPath(value.cwd);
+  const root = physicalPath(policy.root);
+  if (!root || !cwd || !inside(root, cwd)) return {};
   const session = key(agent === 'codex' ? value.session_id : agent + '\0' + value.session_id);
   const prompt = agent === 'claude-code' && db.prepare("SELECT id FROM events WHERE session=? AND event='UserPromptSubmit' ORDER BY id DESC LIMIT 1").get(session);
   const context = {event, source: 'hook', session, turn: key(value.turn_id) || (prompt ? key(session + ':' + prompt.id) : '')};

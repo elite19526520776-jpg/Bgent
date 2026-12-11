@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import { sameWorkspacePath } from './git.mjs';
 import { digest, get, logEvent, put, readPolicy } from './store.mjs';
 import { tokenCounts } from './policy.mjs';
 import { ingestQuota, quotaForecast } from './quota-trend.mjs';
@@ -154,10 +155,9 @@ export class ManagedCodex {
   #pendingOperation = false;
 
   state() {
-    const root = readPolicy(this.db).root;
+    const {root, reserve} = readPolicy(this.db);
     const sessions = get(this.db, 'managed-threads', []).filter((session) => session.root === root)
       .map(({id, model, at}) => ({id, model, at}));
-    const reserve = readPolicy(this.db).reserve;
     const windows = this.windows.map(({trend, sample, ...window}) => ({...window, forecast: quotaForecast({...window, trend}, reserve)}));
     return {connected: Boolean(this.rpc && !this.connecting), connecting: this.connecting, active: this.active,
       windows, quotaAt: this.quotaAt, quotaError: this.quotaError, models: this.models, thread: this.thread,
@@ -295,7 +295,7 @@ export class ManagedCodex {
     if (typeof text !== 'string' || !text.trim() || text.length > 24_000) throw Error('Enter a task prompt of up to 24,000 characters.');
     const policy = readPolicy(this.db);
     const baseline = get(this.db, 'checkpoint');
-    if (!policy.root || baseline?.root !== policy.root) throw Error('Capture a checkpoint for the current workspace first.');
+    if (!sameWorkspacePath(baseline?.root, policy.root)) throw Error('Capture a checkpoint for the current workspace first.');
     if (model && !this.models.some((option) => option.id === model)) throw Error('Choose an available model.');
     this.#pendingOperation = true;
     try {
@@ -317,7 +317,7 @@ export class ManagedCodex {
         throw Error('The managed token budget has been reached.');
       }
       const known = get(this.db, 'managed-threads', []);
-      const previous = resume ? known.find((item) => item.id === resume && item.root === policy.root) : null;
+      const previous = resume ? known.find((item) => item.id === resume && sameWorkspacePath(item.root, policy.root)) : null;
       if (resume && !previous) throw Error('Only Bgent-managed sessions for this workspace can be resumed.');
       const params = {cwd: policy.root, ...(model ? {model} : {})};
       const rpc = this.rpc;
@@ -325,7 +325,7 @@ export class ManagedCodex {
       const opened = previous
         ? await rpc.call('thread/resume', {...params, threadId: previous.id, excludeTurns: true}, 25_000)
         : await rpc.call('thread/start', params, 25_000);
-      if (!opened?.thread?.id || this.rpc !== rpc || readPolicy(this.db).root !== policy.root) {
+      if (!opened?.thread?.id || this.rpc !== rpc || !sameWorkspacePath(readPolicy(this.db).root, policy.root)) {
         throw Error('Session could not start for the selected workspace.');
       }
       this.thread = opened.thread.id;

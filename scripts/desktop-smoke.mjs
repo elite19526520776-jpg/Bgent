@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { git, gitBinary } from '../core/git.mjs';
+import { git, gitBinary, repoRoot } from '../core/git.mjs';
 import { makeHandler } from '../core/hooks-config.mjs';
 import { openStore, put, savePolicy, snapshot } from '../core/store.mjs';
 
@@ -99,7 +99,7 @@ try {
 
   function invokeHook(fixture) {
     const execution = process.platform === 'win32' ? spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', handler.commandWindows], {
-      input: JSON.stringify(fixture), encoding: 'utf8', timeout: 5000, windowsHide: true,
+      input: JSON.stringify(fixture), encoding: 'utf8', timeout: 12_000, windowsHide: true,
     }) : spawnSync('/bin/sh', ['-c', handler.command], {input: JSON.stringify(fixture), encoding: 'utf8', timeout: 5000});
     assert.equal(execution.status, 0, execution.stderr);
     return JSON.parse(execution.stdout);
@@ -108,7 +108,7 @@ try {
   assert.deepEqual(invokeHook(fixture), {});
   const first = await invoke('status');
   assert.equal(first.listener?.event, 'SessionStart');
-  assert.equal(first.policy.root, repo);
+  assert.equal(first.policy.root, repoRoot(repo));
 
   const protectedTest = join(repo, 'strict.test.ts');
   writeFileSync(protectedTest, 'test("keep", () => expect(1).toBe(1));\n');

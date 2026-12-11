@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 
 import { AppServer, ManagedCodex } from '../core/app-server.mjs';
-import { gitBinary, locate, repoRoot, runCheck } from '../core/git.mjs';
+import { gitBinary, locate, repoRoot, runCheck, sameWorkspacePath } from '../core/git.mjs';
 import { configureHooks, installationHealthy, makeHandler, supportedEvents } from '../core/hooks-config.mjs';
 import { generateRules, renderRules } from '../core/rules.mjs';
 import { get, logEvent, openStore, put, readPolicy, savePolicy, snapshot, transaction } from '../core/store.mjs';
@@ -219,7 +219,7 @@ const commands = {
     if (!chosen) return false;
     if (scanBusy || verifyBusy || managed.active || managed.connecting || configBusy) throw Error('Finish the active operation before changing workspace.');
     const root = repoRoot(chosen);
-    if (root !== readPolicy(db).root) {
+    if (!sameWorkspacePath(readPolicy(db).root, root)) {
       managed.disconnect();
       transaction(db, () => {
         savePolicy(db, {root, allowed: [], forbidden: [], authorizeRepeat: false, authorizeScope: false, authorizeInterrupt: false,

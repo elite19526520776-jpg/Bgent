@@ -1,15 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdtempSync, writeFileSync, readFileSync, rmSync, mkdirSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, writeFileSync, readFileSync, rmSync, mkdirSync, symlinkSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { openStore, readPolicy, savePolicy, snapshot } from '../core/store.mjs';
+import { get, openStore, put, readPolicy, savePolicy, snapshot } from '../core/store.mjs';
 import { processHook } from '../core/policy.mjs';
 import { installationHealthy, makeHandler, mergeHooks, configureHooks, supportedEvents } from '../core/hooks-config.mjs';
 import { checkWorkspace, dependencies, makeCheckpoint } from '../core/workspace.mjs';
-import { git, runCheck } from '../core/git.mjs';
-import { quotaWindows, tokenCounts, reserveReached } from '../core/app-server.mjs';
+import { absoluteFile, git, repoRoot, runCheck } from '../core/git.mjs';
+import { ManagedCodex, quotaWindows, tokenCounts, reserveReached } from '../core/app-server.mjs';
+import { grantTestException } from '../core/patch-guard.mjs';
 import { generateRules } from '../core/rules.mjs';
 import { LogReader } from '../core/log-reader.mjs';
 import { codexResources } from '../core/resources.mjs';
@@ -90,6 +91,37 @@ test('merges and uninstalls Bgent without losing existing handlers, with backups
   writeFileSync(path, 'malformed');
   assert.throws(() => configureHooks(path, [handler], ['Stop'], 'install'));
   assert.equal(readFileSync(path, 'utf8'), 'malformed');
+});
+
+test('workspace aliases preserve checkpoint identity and file containment', async (t) => {
+  const {db, repo, root} = fixture(t);
+  const alias = join(root, 'alias');
+  const canonical = repoRoot(repo);
+  symlinkSync(canonical, alias, 'junction');
+  const outsideDirectory = join(root, 'outside');
+  mkdirSync(outsideDirectory);
+  symlinkSync(outsideDirectory, join(canonical, 'escape'), 'junction');
+  symlinkSync(join(outsideDirectory, 'missing'), join(canonical, 'dangling'), 'junction');
+  assert.equal(absoluteFile(canonical, canonical, join(alias, 'main.ts'))?.canonicalPath, 'main.ts');
+  assert.equal(absoluteFile(canonical, canonical, join(alias, 'new.ts'))?.canonicalPath, 'new.ts');
+  assert.equal(absoluteFile(canonical, canonical, join(alias, 'escape', 'new.ts')), null);
+  assert.equal(absoluteFile(canonical, canonical, join(alias, 'dangling', 'new.ts')), null);
+  assert.equal(absoluteFile(canonical, canonical, join(outsideDirectory, 'new.ts')), null);
+  assert.equal(savePolicy(db, {root: alias, mode: 'strict', authorizeTestIntegrity: true}).root, canonical);
+  put(db, 'policy', {...readPolicy(db), root: alias});
+  const saved = {id: 'saved-session', model: 'fixture', at: 42};
+  put(db, 'managed-threads', [{...saved, root: alias}]);
+  writeFileSync(join(alias, 'case.test.ts'), 'test("kept", () => expect(value).toBe(1));\n');
+  const deletion = {tool_name: 'apply_patch', tool_input: {command: '*** Begin Patch\n*** Delete File: case.test.ts\n*** End Patch'}};
+  const blocked = processHook(db, event(alias, 'PreToolUse', deletion));
+  assert.equal(blocked.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.equal(grantTestException(db, snapshot(db).events[0].id), true);
+  await makeCheckpoint(db, {root: alias, goal: 'Use an existing workspace alias', criteria: 'Capture the original repository'});
+  assert.equal(readPolicy(db).root, canonical);
+  assert.equal(snapshot(db).checkpoint.root, canonical);
+  assert.deepEqual(new ManagedCodex(db).state().sessions, [saved]);
+  put(db, 'checkpoint', {...get(db, 'checkpoint'), root: alias});
+  assert.deepEqual((await checkWorkspace(db)).changed, []);
 });
 
 test('snapshot discounts existing dirty findings and detects incremental test weakening', async (t) => {

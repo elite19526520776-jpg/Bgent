@@ -14,7 +14,11 @@ export async function codexResources(pid) {
     if (!system) throw Error('SystemRoot unavailable.');
     const exe = join(system, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
     const script = 'Get-Process -Id ' + pid + ' -ErrorAction Stop | Select-Object ProcessName,WorkingSet64 | ConvertTo-Json -Compress';
-    const {stdout} = await run(exe, ['-NoProfile', '-NonInteractive', '-Command', script], options);
+    const {stdout} = await run(exe, ['-NoProfile', '-NonInteractive', '-Command', script], {...options, timeout: 12_000})
+      .catch((error) => {
+        if (error.killed) throw Error('Windows process lookup timed out.', {cause: error});
+        throw error;
+      });
     const result = JSON.parse(stdout);
     name = result.ProcessName;
     memory = result.WorkingSet64;
