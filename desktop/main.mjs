@@ -1,0 +1,467 @@
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, session, Tray } from 'electron';
+import { execFileSync } from 'node:child_process';
+import { existsSync, lstatSync, realpathSync, readdirSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { homedir } from 'node:os';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { Worker } from 'node:worker_threads';
+
+import { AppServer, ManagedCodex } from '../core/app-server.mjs';
+import { gitBinary, locate, repoRoot, runCheck } from '../core/git.mjs';
+import { configureHooks, installationHealthy, makeHandler, supportedEvents } from '../core/hooks-config.mjs';
+import { generateRules, renderRules } from '../core/rules.mjs';
+import { get, logEvent, openStore, put, readPolicy, savePolicy, snapshot, transaction } from '../core/store.mjs';
+import { LogReader } from '../core/log-reader.mjs';
+import { codexResources } from '../core/resources.mjs';
+import { buildCheckpointBrief, buildEfficiencyReport, taskEvidence } from '../core/report.mjs';
+import { grantTestException } from '../core/patch-guard.mjs';
+import { CLAUDE_EVENTS, identityField } from '../core/agents.mjs';
+
+const folder = dirname(fileURLToPath(import.meta.url));
+const entry = pathToFileURL(join(folder, '../dist/index.html')).href;
+const icon = join(folder, '../assets/icon.png');
+const codeHome = resolve(process.env.CODEX_HOME || join(homedir(), '.codex'));
+const logReader = new LogReader();
+let database;
+let db;
+let managed;
+let window;
+let tray;
+let quitting = false;
+let scanBusy = false;
+let verifyBusy = false;
+let stopSeen = 0;
+let alertSeen = 0;
+let lastScan = 0;
+let interval;
+let resource = {pid: null, memory: null, at: null, error: ''};
+let resourceBusy = false;
+const cn = () => (db ? readPolicy(db).language : 'system') === 'zh' ||
+  ((db ? readPolicy(db).language : 'system') === 'system' && /^zh(?:-|$)/i.test(app.getLocale()));
+const t = (en, zh) => cn() ? zh : en;
+
+function findCodex() {
+  const explicit = db && get(db, 'codex-bin');
+  if (explicit && existsSync(explicit)) return explicit;
+  const found = locate('codex');
+  if (found) return found;
+  if (process.platform === 'darwin') {
+    const candidates = ['/Applications/Codex.app/Contents/Resources/codex', join(homedir(), 'Applications/Codex.app/Contents/Resources/codex')];
+    return candidates.find(existsSync) ?? null;
+  }
+  if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
+    const base = join(process.env.LOCALAPPDATA, 'OpenAI', 'Codex', 'bin');
+    try {
+      return readdirSync(base, {withFileTypes: true}).filter((entry) => entry.isDirectory())
+        .map((entry) => join(base, entry.name, 'codex.exe'))
+        .filter(existsSync).sort((a,b) => lstatSync(b).mtimeMs - lstatSync(a).mtimeMs)[0] ?? null;
+    } catch {}
+  }
+  return null;
+}
+
+let cliCache = {path: null, version: '', at: 0};
+function codexInfo() {
+  const path = findCodex();
+  if (path === cliCache.path && Date.now() - cliCache.at < 30_000) return cliCache;
+  let version = '';
+  if (path) {
+    try { version = execFileSync(path, ['--version'], {encoding: 'utf8', timeout: 2400, maxBuffer: 8192, windowsHide: true}).trim(); } catch {}
+  }
+  cliCache = {path, version, at: Date.now()};
+  return cliCache;
+}
+
+function nativeAlert(kind) {
+  if (!Notification.isSupported() || readPolicy(db).paused) return;
+  const bodies = {
+    approval: t('A managed Codex turn is waiting for your decision.', '受管理的 Codex 任务正在等待人工审批。'),
+    budget: t('A managed turn reached a configured budget.', '受管理的任务已达到设置的预算。'),
+    'budget-warning': t('A managed turn is approaching a configured budget.', '受管理的任务接近设置的预算。'),
+    guard: t('Review the new supervision evidence in Activity.', '请在活动页查看新的监督证据。'),
+  };
+  new Notification({title: 'Bgent', body: bodies[kind], icon}).show();
+}
+
+async function chooser(title, properties, filters) {
+  const result = await dialog.showOpenDialog(window, {title, properties, filters});
+  return result.canceled ? null : realpathSync(result.filePaths[0]);
+}
+
+function worker(operation, data) {
+  return new Promise((done, fail) => {
+    const task = new Worker(new URL('./scan-worker.mjs', import.meta.url), {workerData: {database, operation, data, gitBinary}});
+    const timeout = setTimeout(() => {
+      task.terminate();
+      fail(Error('Workspace analysis timed out.'));
+    }, 90_000);
+    task.once('message', (message) => {
+      clearTimeout(timeout);
+      if (message.error) fail(Error(message.error));
+      else done(message.value);
+    });
+    task.once('error', (error) => { clearTimeout(timeout); fail(error); });
+    task.once('exit', (code) => {
+      clearTimeout(timeout);
+      fail(Error('Workspace analyzer exited (' + code + ').'));
+    });
+  });
+}
+
+async function scan(operation, data) {
+  if (scanBusy || verifyBusy) throw Error('A workspace operation is already running.');
+  scanBusy = true;
+  try {
+    return await worker(operation, data);
+  } finally {
+    scanBusy = false;
+    lastScan = Date.now();
+  }
+}
+
+function configPath(scope, agent) {
+  if (scope === 'user') return join(codeHome, 'hooks.json');
+  if (scope !== 'project' || !readPolicy(db).root) throw Error('Choose a Git workspace for project hooks.');
+  const root = readPolicy(db).root;
+  const config = join(root, agent === 'claude-code' ? '.claude' : '.codex');
+  if (existsSync(config) && (lstatSync(config).isSymbolicLink() || realpathSync(config) !== config)) {
+    throw Error('The project hooks directory redirects outside its expected path.');
+  }
+  return join(config, agent === 'claude-code' ? 'settings.local.json' : 'hooks.json');
+}
+
+async function permission(message, detail, confirmLabel) {
+  const result = await dialog.showMessageBox(window, {
+    type: 'question', message, detail, buttons: [t('Cancel', '取消'), confirmLabel], defaultId: 0, cancelId: 0,
+  });
+  return result.response === 1;
+}
+
+function currentState() {
+  const state = snapshot(db);
+  const installed = get(db, 'installation');
+  const healthy = installationHealthy(installed);
+  const claudeHealthy = installationHealthy(get(db, 'claude-installation'));
+  return {...state, version: app.getVersion(), platform: process.platform, locale: app.getLocale(), cli: codexInfo(), healthy,
+    listener: healthy ? state.listener : null, managed: managed.state(),
+    claudeHealthy, claudeListener: claudeHealthy ? state.claudeListener : null,
+    evidence: taskEvidence(db), log: {path: logReader.path, counts: logReader.counts, error: logReader.error}, resource, busy: scanBusy || verifyBusy,
+  };
+}
+
+let configBusy = false;
+async function updateHooks(operation, scope, agent = 'codex') {
+  if (configBusy) throw Error('A hooks operation is already running.');
+  configBusy = true;
+  try {
+    const installationKey = agent === 'claude-code' ? 'claude-installation' : 'installation';
+    const field = identityField(agent);
+    const installed = get(db, installationKey);
+    const previousId = readPolicy(db)[field];
+    const path = operation === 'remove' ? installed?.path : configPath(scope, agent);
+    if (!path || !readPolicy(db).root) throw Error('Choose the Git workspace to supervise.');
+    if (operation === 'install' && installed && installed.path !== path) throw Error('Remove the previous Bgent hooks before changing installation scope.');
+    const version = agent === 'codex' ? codexInfo().version : 'Claude Code project hooks';
+    const events = operation === 'install' ? (agent === 'claude-code' ? CLAUDE_EVENTS : supportedEvents(version)) : installed.events;
+    if (!events.length) throw Error('No compatible Hook event profile was found for this Codex executable.');
+    const identity = operation === 'install' ? randomUUID() : previousId;
+    const script = app.isPackaged ? join(process.resourcesPath, 'core', 'hook.mjs') : join(folder, '../core/hook.mjs');
+    const handler = operation === 'install'
+      ? makeHandler(process.execPath, script, database, identity, gitBinary, true, process.platform, agent) : installed.handler;
+    const confirmed = await permission(
+      operation === 'install' ? t('Install Bgent hooks?', '安装 Bgent Hooks？') : t('Remove Bgent hooks?', '移除 Bgent Hooks？'),
+      path + '\n\n' + t('Bgent backs up the existing file before merging changes.', '修改前会备份已有文件。'),
+      operation === 'install' ? t('Install hooks', '安装 Hooks') : t('Remove hooks', '移除 Hooks'));
+    if (!confirmed) return false;
+    // Preserve unsupported events and other hook handlers when changing the installed event profile.
+    const oldEvents = installed?.events ?? [];
+    const previous = installed?.handler;
+    const removedEvents = operation === 'install' ? oldEvents.filter((event) => !events.includes(event)) : [];
+    const result = configureHooks(path, [handler], events, operation, previous, removedEvents);
+    transaction(db, () => {
+      savePolicy(db, {[field]: operation === 'install' ? identity : ''});
+      if (previousId) db.prepare('DELETE FROM kv WHERE key=?').run('hook-seen-' + previousId);
+      put(db, installationKey, operation === 'install' ? {path, handler, events, version, backup: result.backup} : null);
+      logEvent(db, {event: 'hooks', code: operation === 'install' ? 'installed' : 'removed', details: {agent, events: events.length}});
+    });
+    return true;
+  } finally {
+    configBusy = false;
+  }
+}
+
+const preferenceKeys = new Set(['mode', 'paused', 'authorizeRepeat', 'authorizeScope', 'authorizeInterrupt', 'authorizeTestIntegrity',
+  'repeat', 'failures', 'maxInterventions', 'cooldownSeconds', 'allowed', 'forbidden', 'maxFiles',
+  'maxDeps', 'reserve', 'maxTokens', 'maxRequests', 'maxMinutes', 'dailyTokens', 'weeklyTokens', 'language']);
+
+const commands = {
+  status: currentState,
+  policy: (patch) => {
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw Error('Invalid settings.');
+    const clean = {};
+    for (const [key, value] of Object.entries(patch)) {
+      if (!preferenceKeys.has(key)) throw Error('Unknown setting.');
+      clean[key] = value;
+    }
+    const before = readPolicy(db);
+    const after = savePolicy(db, clean);
+    if (Object.keys(clean).some((key) => JSON.stringify(before[key]) !== JSON.stringify(after[key]))) {
+      logEvent(db, {event: 'policy', code: after.mode, details: {paused: after.paused,
+        authorizeRepeat: after.authorizeRepeat, authorizeScope: after.authorizeScope, authorizeInterrupt: after.authorizeInterrupt,
+        authorizeTestIntegrity: after.authorizeTestIntegrity}});
+    }
+    return true;
+  },
+  workspace: async () => {
+    if (scanBusy || verifyBusy || managed.active || managed.connecting || configBusy) throw Error('Finish the active operation before changing workspace.');
+    const chosen = await chooser(t('Choose a Git workspace', '选择 Git 工作区'), ['openDirectory']);
+    if (!chosen) return false;
+    if (scanBusy || verifyBusy || managed.active || managed.connecting || configBusy) throw Error('Finish the active operation before changing workspace.');
+    const root = repoRoot(chosen);
+    if (root !== readPolicy(db).root) {
+      managed.disconnect();
+      transaction(db, () => {
+        savePolicy(db, {root, allowed: [], forbidden: [], authorizeRepeat: false, authorizeScope: false, authorizeInterrupt: false,
+          authorizeTestIntegrity: false});
+        for (const key of ['checkpoint', 'checkpoint-scope', 'check', 'verification', 'acceptance', 'hook-usage',
+          'task-progress', 'recovery', 'recovery-summary', 'test-exception']) put(db, key, null);
+        db.prepare('DELETE FROM kv WHERE key LIKE ?').run('hook-seen-%');
+        logEvent(db, {event: 'workspace', code: 'selected'});
+      });
+    }
+    return true;
+  },
+  checkpoint: (data) => scan('checkpoint', {...data, root: readPolicy(db).root}),
+  scan: () => scan('scan'),
+  recovery: async () => {
+    if (!get(db, 'recovery-summary')?.files) throw Error('Create a checkpoint with recovery enabled first.');
+    const parent = await chooser(t('Choose a parent folder for the recovery copy', '选择恢复副本的父文件夹'), ['openDirectory']);
+    return parent ? scan('recovery', parent) : false;
+  },
+  report: async () => {
+    const result = await dialog.showSaveDialog(window, {
+      title: t('Export efficiency report', '导出效率报告'), defaultPath: 'bgent-efficiency.json',
+      filters: [{name: 'JSON', extensions: ['json']}],
+    });
+    if (!result.filePath || result.canceled) return false;
+    const report = buildEfficiencyReport(db, managed.windows);
+    writeFileSync(result.filePath, JSON.stringify(report, null, 2) + '\n', {flag: 'wx', mode: 0o600});
+    return true;
+  },
+  brief: (prompt) => buildCheckpointBrief(db, prompt),
+  testException: async (id) => {
+    if (!Number.isSafeInteger(id)) throw Error('Invalid denial reference.');
+    const event = db.prepare("SELECT details FROM events WHERE id=? AND code='blocked-test-integrity'").get(id);
+    if (!event) throw Error('The denial is no longer available.');
+    const evidence = JSON.parse(event.details);
+    const confirmed = await permission(t('Approve one exact test patch retry?', '批准这一次测试补丁重试？'),
+      evidence.path + '\n' + t('Matches this turn and file state. Expires after five minutes.', '仅匹配当前轮次和文件状态。五分钟后失效。'),
+      t('Approve one retry', '批准一次重试'));
+    return confirmed ? grantTestException(db, id) : false;
+  },
+  accept: async () => {
+    if (managed.active) throw Error('Finish the active managed turn before accepting its result.');
+    const baseline = get(db, 'checkpoint');
+    const report = await scan('scan');
+    if (!(await permission(t('Record acceptance for this task?', '记录此任务的验收？'),
+      baseline.criteria + '\n\n' + t('Open findings', '待复查发现') + ' · ' + report.count,
+      t('Record acceptance', '记录验收')))) return false;
+    const current = await worker('revision', baseline.root);
+    if (get(db, 'checkpoint')?.at !== baseline.at || current.key !== report.revision) {
+      throw Error('Workspace changed during acceptance. Scan and review the latest evidence.');
+    }
+    const verification = get(db, 'verification');
+    put(db, 'acceptance', {at: Date.now(), revision: report.revision, findings: report.count,
+      verified: !!verification?.stable && verification.revision === report.revision && verification.code === 0 && !verification.timedOut});
+    logEvent(db, {event: 'acceptance', code: 'accepted', details: {findings: report.count, partial: report.partial}});
+    return true;
+  },
+  reopen: () => {
+    put(db, 'acceptance', null);
+    logEvent(db, {event: 'acceptance', code: 'reopened'});
+    return true;
+  },
+  watch: (enabled) => { if (typeof enabled !== 'boolean') throw Error('Invalid watch setting.'); put(db, 'watch', enabled); return true; },
+  rulesPreview: renderRules,
+  rulesWrite: (data) => {
+    if (!readPolicy(db).root) throw Error('Choose a workspace first.');
+    return generateRules(readPolicy(db).root, data);
+  },
+  verify: async ({executable, args}) => {
+    const policy = readPolicy(db);
+    if (!policy.root || !get(db, 'checkpoint')) throw Error('Capture a checkpoint first.');
+    if (verifyBusy || scanBusy || managed.active) throw Error('Finish the active operation before running a check.');
+    if (typeof executable !== 'string' || !isAbsolute(executable) || !Array.isArray(args) ||
+      args.length > 80 || args.some((arg) => typeof arg !== 'string' || arg.length > 8192 || arg.includes('\0'))) {
+      throw Error('Use an absolute executable path and a JSON array of arguments.');
+    }
+    verifyBusy = true;
+    try {
+      if (!(await permission(t('Run this workspace command?', '运行此工作区命令？'),
+        executable + '\n' + JSON.stringify(args).slice(0, 500) + '\n' + policy.root, t('Run check', '运行检查')))) return false;
+      const before = await worker('revision', policy.root);
+      const result = await runCheck(policy.root, executable, args);
+      const after = await worker('revision', policy.root);
+      put(db, 'verification', {...result, revision: after.key, stable: before.key === after.key && !before.partial && !after.partial});
+      logEvent(db, {event: 'verification', code: result.timedOut ? 'timed-out' : result.code === 0 ? 'passed' : 'failed', details: {exit: result.code, elapsed: result.elapsed}});
+      return true;
+    } finally { verifyBusy = false; }
+  },
+  cliChoose: async () => {
+    if (managed.rpc || managed.connecting) throw Error('Disconnect App Server before changing executable.');
+    const path = await chooser(t('Choose the Codex executable', '选择 Codex 可执行文件'), ['openFile']);
+    if (!path) return false;
+    if (!lstatSync(path).isFile() || (process.platform === 'win32' && !path.toLowerCase().endsWith('.exe'))) {
+      throw Error('Choose a regular Codex executable (.exe on Windows).');
+    }
+    const confirmed = await permission(t('Use this Codex executable?', '使用此 Codex 可执行文件？'), path, t('Use executable', '使用该文件'));
+    if (!confirmed) return false;
+    put(db, 'codex-bin', path);
+    cliCache.at = 0;
+    return true;
+  },
+  hookInstall: (scope) => updateHooks('install', scope),
+  hookRemove: () => updateHooks('remove'),
+  claudeInstall: () => updateHooks('install', 'project', 'claude-code'),
+  claudeRemove: () => updateHooks('remove', 'project', 'claude-code'),
+  hookProbe: async () => {
+    const info = codexInfo();
+    const root = readPolicy(db).root;
+    const installation = get(db, 'installation');
+    if (!info.version || !root || !installation) throw Error('Install hooks for the current workspace first.');
+    const rpc = new AppServer(info.path, {cwd: root});
+    try {
+      await rpc.initialize();
+      const result = await rpc.call('hooks/list', {cwds: [root]});
+      const hookId = readPolicy(db).hookId;
+      const hooks = (result?.data ?? []).flatMap((item) => item.hooks ?? []);
+      return {found: !!hookId && hooks.some((item) => JSON.stringify(item).includes(hookId))};
+    } finally { await rpc.close(); }
+  },
+  logChoose: async () => {
+    const path = await chooser(t('Choose a local Codex JSONL log', '选择本地 Codex JSONL 日志'), ['openFile'], [{name: 'JSON Lines', extensions: ['jsonl']}]);
+    if (!path) return false;
+    if (!path.toLowerCase().endsWith('.jsonl') || !lstatSync(path).isFile()) throw Error('Choose a regular JSONL file.');
+    logReader.select(path);
+    logReader.read(db);
+    return true;
+  },
+  logStop: () => { logReader.select(''); return true; },
+  resourceStart: async (pid) => {
+    resource = {...await codexResources(pid), error: ''};
+    return true;
+  },
+  resourceStop: () => { resource = {pid: null, memory: null, at: null, error: ''}; return true; },
+  connect: async () => {
+    const {path, version} = codexInfo();
+    if (!path || !version) throw Error('No Codex CLI executable was detected.');
+    await managed.connect(path, readPolicy(db).root || undefined);
+    return true;
+  },
+  disconnect: () => { if (managed.active) throw Error('Interrupt the current turn before disconnecting.'); managed.disconnect(); return true; },
+  quota: () => managed.refreshQuota(),
+  run: (input) => managed.run(input),
+  steer: (data) => managed.steer(data),
+  interrupt: () => managed.interrupt(),
+  approve: ({id, accept}) => {
+    if (typeof accept !== 'boolean') throw Error('Invalid approval decision.');
+    return managed.approve(id, accept);
+  },
+};
+
+function openWindow() {
+  if (window && !window.isDestroyed()) { window.show(); window.focus(); return; }
+  window = new BrowserWindow({title: 'Bgent', width: 1260, height: 850, minWidth: 760, minHeight: 590, icon,
+    autoHideMenuBar: true, backgroundColor: '#f5f4ee', webPreferences: {
+      preload: join(folder, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true,
+      spellcheck: false, devTools: !app.isPackaged,
+    }});
+  window.webContents.setWindowOpenHandler(() => ({action: 'deny'}));
+  window.webContents.on('will-navigate', (event, url) => { if (url !== entry) event.preventDefault(); });
+  window.on('close', (event) => {
+    if (!quitting && tray) { event.preventDefault(); window.hide(); }
+  });
+  window.on('closed', () => { window = null; });
+  void window.loadURL(entry);
+}
+
+function start() {
+  app.setAppUserModelId('org.bgent.desktop');
+  Menu.setApplicationMenu(null);
+  session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+  session.defaultSession.setPermissionCheckHandler(() => false);
+  session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
+    const allowed = details.url.startsWith('file:') || details.url.startsWith('data:');
+    callback({cancel: !allowed});
+  });
+  database = join(app.getPath('userData'), 'guard.sqlite3');
+  db = openStore(database);
+  managed = new ManagedCodex(db, nativeAlert);
+  logReader.select('');
+  alertSeen = db.prepare('SELECT COALESCE(MAX(id),0) AS id FROM events').get().id;
+  stopSeen = alertSeen;
+  ipcMain.handle('bgent:command', async (event, name, payload) => {
+    if (event.sender !== window?.webContents || event.senderFrame?.url !== entry || !Object.hasOwn(commands, name)) {
+      throw Error('Invalid desktop request.');
+    }
+    try { return {ok: true, result: (await commands[name](payload)) ?? null}; }
+    catch (error) { return {ok: false, error: String(error.message ?? error).slice(0, 900)}; }
+  });
+  try {
+    tray = new Tray(nativeImage.createFromPath(icon).resize({width: 20, height: 20}));
+    tray.setToolTip('Bgent');
+    tray.setContextMenu(Menu.buildFromTemplate([
+      {label: t('Open Bgent', '打开 Bgent'), click: openWindow},
+      {label: t('Quit Bgent', '退出 Bgent'), click: () => app.quit()},
+    ]));
+    tray.on('click', openWindow);
+  } catch {}
+  interval = setInterval(() => {
+    try {
+      const policy = readPolicy(db);
+      void managed.checkBudget().catch(() => {});
+      if (policy.paused) return;
+      logReader.read(db);
+      if (!resourceBusy && resource.pid && Date.now() - resource.at > 15_000) {
+        const pid = resource.pid;
+        resourceBusy = true;
+        void codexResources(pid).then((result) => {
+          if (resource.pid === pid) resource = {...result, error: ''};
+        }).catch(() => {
+          if (resource.pid === pid) resource = {pid: null, memory: null, at: Date.now(), error: t('Codex process is no longer available.', 'Codex 进程已不可用。')};
+        }).finally(() => { resourceBusy = false; });
+      }
+      const alert = db.prepare("SELECT MAX(id) AS id FROM events WHERE source='hook' AND code IN ('repeat-error','blocked-scope','blocked-repeat','blocked-test-integrity')").get().id;
+      if (alert > alertSeen) {
+        alertSeen = alert;
+        if (policy.mode !== 'observe') nativeAlert('guard');
+      }
+      const stop = db.prepare("SELECT MAX(id) AS id FROM events WHERE source='hook' AND event='Stop'").get().id;
+      if (!scanBusy && !verifyBusy && get(db, 'checkpoint') && (get(db, 'watch') || stop > stopSeen) && Date.now() - lastScan > 20_000) {
+        stopSeen = stop ?? stopSeen;
+        void scan('scan').catch(() => logEvent(db, {event: 'workspace-scan', code: 'scan-error'}));
+      }
+    } catch {}
+  }, 3000);
+  openWindow();
+}
+
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on('second-instance', () => { if (db) openWindow(); });
+  app.on('activate', () => { if (db) openWindow(); });
+  app.on('window-all-closed', () => { if (!tray) app.quit(); });
+  app.on('before-quit', () => {
+    quitting = true;
+    clearInterval(interval);
+    void managed?.disconnect();
+  });
+  void app.whenReady().then(start).catch((error) => {
+    console.error('Bgent startup failed:', error.message);
+    dialog.showErrorBox('Bgent', String(error.message).slice(0, 800));
+    app.exit(1);
+  });
+}
+

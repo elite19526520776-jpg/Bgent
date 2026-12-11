@@ -1,0 +1,100 @@
+{
+  "name": "bgent",
+  "version": "0.2.0",
+  "description": "Budget Guard Agent — local supervision for Codex",
+  "author": "Bgent contributors",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "main": "desktop/main.mjs",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "dev": "npm run build && electron .",
+    "build": "tsc --noEmit && vite build",
+    "test": "node --disable-warning=ExperimentalWarning --test --test-concurrency=1 tests/*.test.mjs",
+    "test:coverage": "node --disable-warning=ExperimentalWarning --test --test-concurrency=1 --experimental-test-coverage --test-coverage-include=core/*.mjs tests/*.test.mjs",
+    "test:codex": "node --disable-warning=ExperimentalWarning scripts/live-codex.mjs && node --disable-warning=ExperimentalWarning scripts/offline-codex.mjs",
+    "benchmark": "node --disable-warning=ExperimentalWarning scripts/benchmark.mjs",
+    "benchmark:codex": "node --disable-warning=ExperimentalWarning scripts/benchmark-codex.mjs",
+    "pack": "npm run build && electron-builder --dir",
+    "dist": "npm run build && electron-builder --publish never"
+  },
+  "dependencies": {
+    "web-tree-sitter": "0.25.10",
+    "tree-sitter-wasms": "0.1.13",
+    "react": "19.2.0",
+    "react-dom": "19.2.0"
+  },
+  "devDependencies": {
+    "@types/react": "19.2.2",
+    "@types/react-dom": "19.2.2",
+    "electron": "45.7.0",
+    "electron-builder": "26.18.0",
+    "typescript": "5.9.3",
+    "vite": "7.3.8"
+  },
+  "overrides": {
+    "tar": "8.1.7"
+  },
+  "build": {
+    "appId": "org.bgent.desktop",
+    "productName": "Bgent",
+    "directories": {
+      "output": "work/packages"
+    },
+    "files": [
+      "dist/**/*",
+      "desktop/**/*",
+      "core/**/*",
+      "assets/icon.png",
+      "package.json",
+      "LICENSE",
+      "THIRD_PARTY_NOTICES.md"
+    ],
+    "extraResources": [
+      {
+        "from": "core",
+        "to": "core",
+        "filter": [
+          "hook.mjs",
+          "policy.mjs",
+          "store.mjs",
+          "git.mjs",
+          "tool-evidence.mjs",
+          "patch-guard.mjs",
+          "agents.mjs"
+        ]
+      }
+    ],
+    "asarUnpack": [
+      "**/*.wasm"
+    ],
+    "win": {
+      "target": "nsis",
+      "icon": "assets/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "deleteAppDataOnUninstall": false,
+      "artifactName": "Bgent-${version}-Windows-${arch}-Setup.${ext}"
+    },
+    "mac": {
+      "target": "dmg",
+      "icon": "assets/icon.icns",
+      "category": "public.app-category.developer-tools",
+      "artifactName": "Bgent-${version}-macOS-${arch}.${ext}"
+    },
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "icon": "assets/icon.png",
+      "category": "Development",
+      "maintainer": "Bgent contributors <maintainers@bgent.example>"
+    }
+  }
+}

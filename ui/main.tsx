@@ -1,0 +1,479 @@
+import { useCallback, useEffect, useState } from 'react';
+import type { ReactNode } from 'react';
+import { createRoot } from 'react-dom/client';
+import type { Act, Language, Mode, Policy, State, Translate, Usage } from './state';
+import { codeLabel, Icon, Mark, nameOf, Stream, when } from './visuals';
+import './style.css';
+
+type View = 'overview' | 'connections' | 'workspace' | 'policy' | 'managed' | 'activity';
+type Props = {state: State; t: Translate; act: Act; locale: string; busy: boolean};
+const number = (value: number | null | undefined, locale: string) => value == null ? '—' : new Intl.NumberFormat(locale).format(value);
+const modeLabel = (mode: Mode, t: Translate) => ({observe: t('Observe', '观察'), balanced: t('Balanced', '平衡'), strict: t('Strict', '严格')})[mode];
+
+function Panel({title, extra, children, className = ''}: {title: string; extra?: ReactNode; children: ReactNode; className?: string}) {
+  return <section className={'panel ' + className}><div className="panel-heading"><h2>{title}</h2>{extra}</div>{children}</section>;
+}
+function Pill({tone = '', children}: {tone?: string; children: ReactNode}) {
+  return <span className={'pill ' + tone}>{children}</span>;
+}
+function Empty({children}: {children: ReactNode}) {
+  return <p className="empty">{children}</p>;
+}
+function UsageGrid({usage, t, locale}: {usage: Usage | null; t: Translate; locale: string}) {
+  const fields = [[t('Total', '总计'), usage?.total], [t('Input', '输入'), usage?.input], [t('Output', '输出'), usage?.output],
+    [t('Cached input', '缓存输入'), usage?.cached], [t('Reasoning', '推理'), usage?.reasoning]] as const;
+  return <dl className="usage-grid">{fields.map(([label, value]) =>
+    <div key={label}><dt>{label}</dt><dd>{number(value, locale)}</dd></div>)}</dl>;
+}
+
+function ActivityTable({state, t, locale, act, compact = false}: Pick<Props, 'state' | 't' | 'locale'> & {act?: Act; compact?: boolean}) {
+  const [source, setSource] = useState('');
+  const rows = state.events.filter((row) => !source || row.source === source).slice(0, compact ? 6 : 100);
+  const sourceName = (key: string) => ({hook: 'Hook', 'app-server': 'App Server', local: t('Local', '本地'), log: t('Read-only log', '只读日志')})[key] ?? key;
+  return <>
+    {!compact && <label className="inline-label">{t('Source', '来源')} <select value={source} onChange={(e) => setSource(e.target.value)}>
+      <option value="">{t('All sources', '全部来源')}</option>
+      {['hook', 'app-server', 'local', 'log'].map((item) => <option key={item} value={item}>{sourceName(item)}</option>)}
+    </select></label>}
+    {rows.length === 0 ? <Empty>{t('No events have been recorded for this source.', '此来源暂无事件。')}</Empty> :
+      <div className="table-scroll"><table><thead><tr><th>{t('Event', '事件')}</th><th>{t('Source', '来源')}</th><th>{t('Time', '时间')}</th>
+        {!compact && <th>{t('Evidence', '证据')}</th>}</tr></thead><tbody>{rows.map((row) => <tr key={row.id}>
+        <td><strong>{row.code && row.code !== 'read-ok' ? codeLabel(row.code, t) : row.event}</strong>
+          {row.code && row.code !== 'read-ok' && <small>{row.event}</small>}</td>
+        <td>{row.source === 'hook' && row.details.agent === 'claude-code' ? 'Claude Code Hook' : sourceName(row.source)}</td><td className="mono">{when(row.at, locale)}</td>
+        {!compact && <td>{Object.keys(row.details).length > 0 && <details><summary>{t('Details', '详情')}</summary><pre>{JSON.stringify(row.details, null, 2)}</pre></details>}
+          {act && row.code === 'blocked-test-integrity' && Date.now() - row.at < 600000 &&
+            <button className="secondary" onClick={() => void act('testException', row.id, t('One exact retry approved.', '已批准一次精确重试。'))}>
+              {t('Approve exact retry', '批准精确重试')}</button>}</td>}
+      </tr>)}</tbody></table></div>}
+  </>;
+}
+
+function Overview({state, t, locale, go}: Props & {go: (view: View) => void}) {
+  const hookCount = state.totals.filter((row) => row.source === 'hook').reduce((sum, row) => sum + row.count, 0);
+  const blockCount = state.totals.filter((row) => row.code.startsWith('blocked-')).reduce((sum, row) => sum + row.count, 0);
+  const live = state.listener && Date.now() - state.listener.at < 20 * 60_000;
+  return <>
+    <div className="overview-top"><section className="signal">
+      <div className="signal-top"><span>{t('Official client supervision', '官方客户端监督')}</span>
+        <span className={'signal-state ' + (live && !state.policy.paused ? 'is-live' : '')}><i/>{state.policy.paused ? t('Paused', '已暂停') :
+          live ? t('Receiving events', '近期收到事件') : state.listener ? t('Last seen earlier', '事件已超出活跃窗口') :
+            state.install ? t('Awaiting first event', '等待首个事件') : t('Hooks not installed', 'Hooks 尚未安装')}</span></div>
+      <h2>{state.listener ? t('Codex event stream', 'Codex 事件流') : t('Connect your workspace', '连接你的工作区')}</h2>
+      <p>{state.listener ? state.listener.event + ' · ' + when(state.listener.at, locale) :
+        t('Link Codex Desktop or CLI and verify the first hook event.', '配置 Codex Desktop 或 CLI，验证是否收到首个 Hook 事件。')}</p>
+      <div className="signal-bottom"><Stream events={state.events} t={t}/><button className="signal-button" onClick={() => go('connections')}>
+        {t('Connections', '接入管理')} <Icon name="arrow" size={16}/></button></div>
+    </section>
+    <section className="quick-workspace"><Icon name="folder" size={23}/><h2>{state.policy.root ? nameOf(state.policy.root) : t('Workspace', '工作区')}</h2>
+      <p>{state.policy.root || t('Select a Git repository to enable workspace supervision.', '选择 Git 仓库，启用工作区监督。')}</p>
+      <button className="secondary" onClick={() => go('workspace')}>{state.policy.root ? t('Review workspace', '查看工作区') : t('Set up workspace', '设置工作区')} <Icon name="arrow" size={15}/></button>
+    </section></div>
+    <div className="metrics">
+      <div><span>{t('Retained hook events', '已留存 Hook 事件')}</span><strong>{number(hookCount, locale)}</strong></div>
+      <div><span>{t('Audited denials', '已审计的拦截')}</span><strong>{number(blockCount, locale)}</strong></div>
+      <div><span>{t('New quality findings', '新增质量发现')}</span><strong>{number(state.check?.count, locale)}</strong></div>
+      <div><span>{t('Protection mode', '保护模式')}</span><strong className="mode-text">{modeLabel(state.policy.mode, t)}</strong></div>
+    </div>
+    <Panel title={t('Recent activity', '近期活动')} extra={<button className="text-button" onClick={() => go('activity')}>{t('View activity', '查看活动')} <Icon name="arrow" size={16}/></button>}>
+      <ActivityTable state={state} t={t} locale={locale} compact/>
+    </Panel>
+  </>;
+}
+
+function Connections({state, act, t, locale, busy}: Props) {
+  const [scope, setScope] = useState('project');
+  const [result, setResult] = useState('');
+  const [pid, setPid] = useState('');
+  async function probe() {
+    const payload = await act<{found: boolean}>('hookProbe');
+    if (payload) setResult(payload.found ?
+      t('Codex discovered Bgent’s configuration. Verify receipt by starting or resuming a local Codex session.',
+        'Codex 已发现 Bgent 配置。请启动或恢复本地 Codex 会话，验证事件接收。') :
+      t('Codex did not discover Bgent’s hooks for this directory. Check project trust and hook settings.',
+        'Codex 未发现此目录的 Bgent Hooks。请检查项目的信任状态和 Hooks 设置。'));
+  }
+  return <div className="stack">
+    <Panel title={t('Codex executable', 'Codex 可执行文件')} extra={<Pill tone={state.cli.version ? 'positive' : ''}>{state.cli.version || t('Version unavailable', '版本未知')}</Pill>}>
+      <p className="path">{state.cli.path || t('No Codex executable detected. Select the installed CLI.', '未检测到 Codex 可执行文件。请选择已安装的 CLI。')}</p>
+      <button className="secondary" disabled={busy || state.managed.connected} onClick={() => void act('cliChoose')}>{t('Choose executable', '选择可执行文件')}</button>
+    </Panel>
+    <Panel title={t('Official Hooks', '官方 Hooks')} extra={<Pill tone={state.listener ? 'positive' : ''}>
+      {state.listener ? t('Receipt verified', '已收到事件') : state.install ? (state.healthy ? t('Awaiting event', '等待事件') : t('Configuration changed', '配置已变化')) : t('Unconfigured', '未配置')}</Pill>}>
+      <p>{t('Install for a trusted project or your Codex user configuration. Bgent monitors the selected Git workspace.', '可安装到受信任的项目或 Codex 用户配置。Bgent 监督当前所选 Git 工作区。')}</p>
+      <p>{t('CLI: review with /hooks. Desktop: select Review hooks or Settings → Hooks. Start or resume a local session after reviewing.', 'CLI 使用 /hooks 审核。桌面端选择“审核 Hooks”或“设置 → Hooks”。审核后启动或恢复本地会话。')}</p>
+      {state.install && <><div className="path">{state.install.path}</div>
+        {state.install.backup && <p className="fine">{t('Latest backup', '最近备份')} <code>{state.install.backup}</code></p>}
+        <p className="fine">{state.install.events.join(' · ')}</p></>}
+      {state.listener && <p>{t('Latest verified receipt', '最近一次已验证收件')} <strong>{state.listener.event}</strong> <time>{when(state.listener.at, locale)}</time></p>}
+      <div className="actions">
+        {!state.install && <label className="inline-label">{t('Install scope', '安装范围')} <select value={scope} onChange={(e) => setScope(e.target.value)}>
+          <option value="project">{t('Trusted project', '受信任的项目')}</option><option value="user">{t('Codex user', 'Codex 用户')}</option>
+        </select></label>}
+        {!state.install && <button className="primary" disabled={busy || !state.policy.root || !state.cli.version} onClick={() => void act('hookInstall', scope, t('Hooks merged. Review them in Codex.', 'Hooks 已合并，请在 Codex 中审核。'))}>{t('Install hooks', '安装 Hooks')}</button>}
+        {state.install && <><button className="secondary" disabled={busy} onClick={() => void probe()}>{t('Check discovery', '检测配置发现')}</button>
+          <button className="secondary danger" disabled={busy} onClick={() => void act('hookRemove', undefined, t('Bgent hooks removed.', '已移除 Bgent Hooks。'))}>{t('Remove hooks', '移除 Hooks')}</button></>}
+      </div>
+      {result && <p role="status" className="note">{result}</p>}
+      {!state.policy.root && <p className="fine">{t('Choose a Git workspace in Workspace before installing.', '先在工作区页面选择 Git 仓库。')}</p>}
+    </Panel>
+    <Panel title={t('Claude Code project hooks', 'Claude Code 项目 Hooks')} extra={<Pill tone={state.claudeListener ? 'positive' : ''}>
+      {state.claudeListener ? t('Receipt verified', '已收到事件') : state.claudeInstall ?
+        (state.claudeHealthy ? t('Awaiting event', '等待事件') : t('Configuration changed', '配置已变化')) : t('Unconfigured', '未配置')}</Pill>}>
+      <p>{t('Add local project hooks for Claude Code file reads, edit scope, and operation receipts. Review them in Claude Code with /hooks.',
+        '为 Claude Code 添加本地项目 Hooks，监督文件读取、编辑范围和操作回执。请在 Claude Code 中用 /hooks 审核。')}</p>
+      {state.claudeInstall && <p className="path">{state.claudeInstall.path}</p>}
+      {state.claudeListener && <p>{state.claudeListener.event} · {when(state.claudeListener.at, locale)}</p>}
+      <div className="actions">{state.claudeInstall ?
+        <button className="secondary" disabled={busy} onClick={() => void act('claudeRemove', undefined, t('Claude Code hooks removed.', '已移除 Claude Code Hooks。'))}>
+          {t('Remove Claude hooks', '移除 Claude Hooks')}</button> :
+        <button className="secondary" disabled={busy || !state.policy.root} onClick={() => void act('claudeInstall', undefined, t('Claude Code hooks merged.', '已合并 Claude Code Hooks。'))}>
+          {t('Install Claude hooks', '安装 Claude Hooks')}</button>}</div>
+    </Panel>
+    <Panel title={t('Limited compatibility', '有限兼容')} extra={<Pill>{t('Read-only', '只读')}</Pill>}>
+      <p>{t('Watch new event metadata in a local Codex JSONL log you select. Git monitoring is available in Workspace.', '增量读取你选定的本地 Codex JSONL 日志事件元数据。Git 监控在工作区页面开启。')}</p>
+      {state.log.path && <p className="path">{state.log.path}</p>}
+      {state.log.error && <p role="alert" className="error-text">{state.log.error}</p>}
+      <div className="actions"><button className="secondary" disabled={busy} onClick={() => void act('logChoose')}>{t('Choose JSONL log', '选择 JSONL 日志')}</button>
+        {state.log.path && <button className="secondary" disabled={busy} onClick={() => void act('logStop')}>{t('Stop reading log', '停止读取日志')}</button>}</div>
+      {state.log.counts && <UsageGrid usage={state.log.counts} locale={locale} t={t}/>}
+      <form className="steer" onSubmit={(event) => {event.preventDefault(); void act('resourceStart', Number(pid));}}>
+        <label>{t('Codex process ID', 'Codex 进程 ID')}<input type="number" required min={1} max={2147483647} value={pid} onChange={(event) => setPid(event.target.value)}/></label>
+        <button className="secondary" disabled={busy}>{t('Monitor process memory', '监控进程内存')}</button>
+      </form>
+      {state.resource.pid && <div className="actions"><Pill>{t('Resident memory', '常驻内存')} {number(Math.round((state.resource.memory ?? 0) / 1048576), locale)} MiB</Pill>
+        <span className="fine">PID {state.resource.pid} · {when(state.resource.at, locale)}</span>
+        <button className="secondary" onClick={() => void act('resourceStop')}>{t('Stop process monitoring', '停止进程监控')}</button></div>}
+      {state.resource.error && <p className="error-text" role="alert">{state.resource.error}</p>}
+    </Panel>
+  </div>;
+}
+
+function Workspace({state, act, t, locale, busy}: Props) {
+  const [goal, setGoal] = useState(state.checkpoint?.goal ?? '');
+  const [criteria, setCriteria] = useState(state.checkpoint?.criteria ?? '');
+  const [taskAllowed, setTaskAllowed] = useState(state.checkpoint?.scope?.allowed.join('\n') ?? '');
+  const [taskForbidden, setTaskForbidden] = useState(state.checkpoint?.scope?.forbidden.join('\n') ?? '');
+  const [taskFiles, setTaskFiles] = useState(state.checkpoint?.scope?.maxFiles ?? 0);
+  const [taskDeps, setTaskDeps] = useState(state.checkpoint?.scope?.maxDeps ?? 1000);
+  const [includeRecovery, setIncludeRecovery] = useState(false);
+  const [recoveryPath, setRecoveryPath] = useState('');
+  const [executable, setExecutable] = useState('');
+  const [args, setArgs] = useState('[]');
+  const [invalid, setInvalid] = useState('');
+  const [rules, setRules] = useState(['scope', 'reuse', 'retry', 'verify', 'privacy']);
+  const [rulesPreview, setRulesPreview] = useState('');
+  const blocked = busy || state.busy;
+  const hasRoot = !!state.policy.root;
+  const options = {language: locale.startsWith('zh') ? 'zh' : 'en', selections: rules};
+  const check = state.check;
+  const verification = state.verification;
+  return <div className="stack">
+    <Panel title={t('Git repository', 'Git 仓库')} extra={<button className="secondary" disabled={blocked || state.managed.active} onClick={() => void act('workspace')}>{t('Choose workspace', '选择工作区')}</button>}>
+      <p className="path">{state.policy.root || t('Select the repository you want Bgent to monitor.', '选择希望 Bgent 监督的仓库。')}</p>
+      <label className="check-label"><input type="checkbox" checked={state.watch} disabled={!state.checkpoint || busy}
+        onChange={(event) => void act('watch', event.target.checked)}/>{t('Monitor Git and files in the background', '在后台监督 Git 和文件变更')}</label>
+    </Panel>
+    <Panel title={t('Task checkpoint', '任务检查点')} extra={state.checkpoint && <Pill tone="positive">{when(state.checkpoint.at, locale)}</Pill>}>
+      <form className="form-grid" onSubmit={(event) => {
+        event.preventDefault();
+        const paths = (text: string) => text.split('\n').map((line) => line.trim()).filter(Boolean);
+        const scope = {allowed: paths(taskAllowed), forbidden: paths(taskForbidden), maxFiles: taskFiles, maxDeps: taskDeps};
+        void act('checkpoint', {goal, criteria, scope, includeRecovery}, t('Task checkpoint saved.', '已保存任务检查点。'));
+      }}>
+        <label>{t('Task goal', '任务目标')}<textarea value={goal} onChange={(event) => setGoal(event.target.value)} maxLength={4000} rows={2} required/></label>
+        <label>{t('Acceptance criteria', '验收标准')}<textarea value={criteria} onChange={(event) => setCriteria(event.target.value)} maxLength={4000} rows={2} required/></label>
+        <details className="span-all"><summary>{t('Task-specific scope and budgets', '任务级范围与预算')}</summary>
+          <p className="fine">{t('Task rules apply together with the workspace rules. Enter one relative path per line.', '任务级规则与工作区规则同时生效。每行输入一个相对路径。')}</p>
+          <div className="form-grid">
+            <label>{t('Task allowed paths', '任务允许路径')}<textarea rows={2} value={taskAllowed} onChange={(e) => setTaskAllowed(e.target.value)}/></label>
+            <label>{t('Task forbidden paths', '任务禁止路径')}<textarea rows={2} value={taskForbidden} onChange={(e) => setTaskForbidden(e.target.value)}/></label>
+            <label>{t('Task file limit (0 inherits)', '任务文件上限（0 为沿用）')}<input type="number" min={0} max={10000} value={taskFiles} onChange={(e) => setTaskFiles(Number(e.target.value))}/></label>
+            <label>{t('Task dependency limit', '任务新增依赖上限')}<input type="number" min={0} max={1000} value={taskDeps} onChange={(e) => setTaskDeps(Number(e.target.value))}/></label>
+          </div>
+        </details>
+        <label className="check-label span-all"><input type="checkbox" checked={includeRecovery} onChange={(event) => setIncludeRecovery(event.target.checked)}/>
+          {t('Keep a local recovery copy of eligible files (up to 8 MiB)', '保留符合条件的文件恢复副本（最多 8 MiB）')}</label>
+        <div className="actions span-all"><button className="primary" disabled={!hasRoot || blocked || state.managed.active}>
+          {state.checkpoint ? t('Replace checkpoint', '重新建立检查点') : t('Capture checkpoint', '建立检查点')}</button>
+          {state.checkpoint && <span className="fine">{state.checkpoint.count} {t('indexed files', '个已索引文件')} · {state.checkpoint.dirty.length} {t('existing local changes', '个初始本地变更')}</span>}</div>
+      </form>
+      {state.recovery && <div className="actions"><Pill>{state.recovery.files} {t('files captured', '个文件已保存')}</Pill>
+        {!!state.recovery.omitted && <Pill tone="caution">{state.recovery.omitted} {t('omitted', '个文件未保存')}</Pill>}
+        <button className="secondary" disabled={blocked || !state.recovery.files} onClick={async () => {
+          const exported = await act<{directory: string} | false>('recovery', undefined, t('Recovery copy exported to a new folder.', '恢复副本已导出到新文件夹。'));
+          if (exported) setRecoveryPath(exported.directory);
+        }}>{t('Export recovery copy', '导出恢复副本')}</button></div>}
+      {recoveryPath && <p className="path">{recoveryPath}</p>}
+      {!!state.checkpoint?.dirty.length && <details><summary>{t('Existing local changes', '已有本地变更')}</summary><ul className="files">{state.checkpoint.dirty.map((path) => <li key={path}>{path}</li>)}</ul></details>}
+    </Panel>
+    <Panel title={t('Incremental quality and scope', '增量质量与范围')} extra={<button className="secondary" disabled={blocked || !state.checkpoint}
+      onClick={() => void act('scan', undefined, t('Workspace scan completed.', '工作区扫描完成。'))}><Icon name="refresh" size={16}/>{t('Scan changes', '扫描变更')}</button>}>
+      <p className="fine">{t('Basic AST analysis for TypeScript, JavaScript, Python and Rust. Findings may require review.', '支持 TypeScript、JavaScript、Python 和 Rust 的基础 AST 分析。发现项可能需要人工复查。')}</p>
+      {!check ? <Empty>{t('Capture a checkpoint and scan to compare changes against it.', '建立检查点并扫描，查看相对基线的变更。')}</Empty> :
+        <><div className="actions"><Pill>{check.changed.length} {t('changed files', '个文件变更')}</Pill>
+          <Pill tone={check.count ? 'caution' : 'positive'}>{check.count} {t('new findings', '项新增发现')}</Pill>
+          <Pill>{when(check.at, locale)}</Pill>{check.partial && <Pill tone="caution">{t('Partial scan', '部分扫描')}</Pill>}</div>
+          {!!check.changed.length && <details><summary>{t('Changed files', '变更文件')}</summary><ul className="files">{check.changed.slice(0, 300).map((path) => <li key={path}>{path}</li>)}</ul></details>}
+          {!!check.addedDependencies.length && <details><summary>{t('Added dependencies', '新增依赖')}</summary><ul className="files">{check.addedDependencies.slice(0, 300).map((path) => <li key={path}>{path}</li>)}</ul></details>}
+          {!!check.skipped.length && <details><summary>{t('Analysis skipped these paths', '以下文件未能分析')}</summary><ul className="files">{check.skipped.map((path) => <li key={path}>{path}</li>)}</ul></details>}
+          {!!check.findings.length && <ul className="findings">{check.findings.map((item, index) => <li key={index}>
+            <strong>{codeLabel(item.code, t)}</strong><span>{item.related?.join(' ↔ ') || item.path}{item.line ? ':' + item.line : ''}{item.value != null ? ' · ' + item.value : ''}</span>
+          </li>)}</ul>}</>}
+    </Panel>
+    <Panel title={t('Run a project check', '运行项目检查')}>
+      <p>{t('Run an existing project test, linter or compiler with explicit arguments. The exit status and bounded output are saved locally.', '使用明确的参数运行项目已有测试、Linter 或编译器。本地保存退出状态和有界输出。')}</p>
+      <form className="form-grid" onSubmit={(event) => {
+        event.preventDefault();
+        let parsed: unknown;
+        try { parsed = JSON.parse(args); } catch { setInvalid(t('Arguments must be a valid JSON array.', '参数必须是有效的 JSON 数组。')); return; }
+        setInvalid('');
+        void act('verify', {executable, args: parsed}, t('Check evidence saved.', '已保存检查证据。'));
+      }}>
+        <label>{t('Absolute executable path', '可执行文件绝对路径')}<input value={executable} onChange={(e) => setExecutable(e.target.value)} required/></label>
+        <label>{t('Arguments as a JSON array', '参数（JSON 数组）')}<input value={args} onChange={(e) => setArgs(e.target.value)} required/></label>
+        <div className="span-all actions"><button className="primary" disabled={blocked || !state.checkpoint || state.managed.active}>{t('Run check', '运行检查')}</button>
+          {invalid && <span role="alert" className="error-text">{invalid}</span>}</div>
+      </form>
+      {verification && <div className="verification">
+        <div className="actions"><Pill tone={verification.code === 0 && !verification.timedOut ? 'positive' : 'caution'}>
+          {verification.timedOut ? t('Timed out', '超时') : t('Exit', '退出码') + ' ' + (verification.code ?? verification.signal ?? '—')}</Pill>
+          <time>{when(verification.at, locale)}</time>{(!verification.stable || check?.revision !== verification.revision) &&
+            <Pill tone="caution">{t('Latest scan has no matching check', '最近扫描没有匹配的检查')}</Pill>}</div>
+        <details><summary>{t('Captured output', '已捕获输出')}{verification.truncated && t(' (truncated)', '（已截断）')}</summary>
+          <pre>{verification.failure || verification.output || '—'}</pre></details>
+      </div>}
+    </Panel>
+    {state.checkpoint && <Panel title={t('Task acceptance', '任务验收')} extra={<Pill tone={state.evidence.status === 'ready-for-review' ? 'positive' : ''}>
+      {codeLabel(state.evidence.status, t)}</Pill>}>
+      <p>{state.checkpoint.criteria}</p>
+      {state.acceptance && <div className="actions"><Pill tone="positive">{t('User accepted', '用户已验收')}</Pill>
+        <time>{when(state.acceptance.at, locale)}</time>
+        <Pill>{state.acceptance.verified ? t('Matching passing check', '有匹配的通过证据') : t('Passing check unavailable', '无匹配的通过证据')}</Pill></div>}
+      <div className="actions">{state.acceptance ?
+        <button className="secondary" disabled={blocked} onClick={() => void act('reopen')}>{t('Reopen acceptance', '重新进入验收')}</button> :
+        <button className="secondary" disabled={blocked || state.managed.active} onClick={() => void act('accept', undefined, t('Acceptance recorded.', '已记录验收。'))}>{t('Record acceptance', '记录验收')}</button>}</div>
+    </Panel>}
+    <Panel title={t('Project rules', '项目规则')} extra={<Pill>AGENTS.md</Pill>}>
+      <div className="rule-grid">{[['scope', t('Scope', '任务范围')], ['reuse', t('Reuse', '复用优先')], ['retry', t('Retries', '重试依据')],
+        ['verify', t('Verification', '测试验收')], ['privacy', t('Privacy', '数据隐私')]].map(([key, label]) =>
+        <label className="check-label" key={key}><input type="checkbox" checked={rules.includes(key)} onChange={(event) => {
+          setRules((items) => event.target.checked ? [...items, key] : items.filter((item) => item !== key)); setRulesPreview('');
+        }}/>{label}</label>)}</div>
+      <div className="actions"><button className="secondary" disabled={busy || !rules.length}
+        onClick={async () => {const preview = await act<string>('rulesPreview', options); if (preview) setRulesPreview(preview);}}>{t('Preview rules', '预览规则')}</button>
+        <button className="secondary" disabled={blocked || !hasRoot || !rules.length}
+          onClick={() => void act('rulesWrite', options, t('Created AGENTS.md.', '已创建 AGENTS.md。'))}>{t('Create AGENTS.md', '创建 AGENTS.md')}</button></div>
+      {rulesPreview && <pre>{rulesPreview}</pre>}
+    </Panel>
+  </div>;
+}
+
+function Protection({state, act, t, busy}: Props) {
+  const [draft, setDraft] = useState<Policy>(state.policy);
+  const [allowed, setAllowed] = useState(draft.allowed.join('\n'));
+  const [forbidden, setForbidden] = useState(draft.forbidden.join('\n'));
+  const numberKeys = ['repeat', 'failures', 'maxInterventions', 'cooldownSeconds', 'maxFiles', 'maxDeps',
+    'reserve', 'maxTokens', 'maxRequests', 'maxMinutes', 'dailyTokens', 'weeklyTokens'] as const;
+  const labels = [t('Repeat threshold', '重复次数阈值'), t('Identical failure threshold', '同类失败次数阈值'),
+    t('Interventions per turn', '每轮干预次数'), t('Feedback cooldown (seconds)', '干预冷却（秒）'),
+    t('Changed file budget', '变更文件预算'), t('New dependency budget', '新增依赖预算'),
+    t('Official quota reserve (%)', '官方额度保留比例（%）'), t('Tokens per managed turn', '受管理任务 Token 预算'),
+    t('Model attempts per turn (Hooks)', '每轮模型请求数（Hooks）'), t('Minutes per managed turn', '受管理任务时长（分钟）'),
+    t('Managed tokens per 24 hours', '24 小时受管理 Token'), t('Managed tokens per 7 days', '7 天受管理 Token')];
+  const bounds = [[2,12], [2,12], [0,5], [15,3600], [0,10000], [0,1000], [0,99], [0,100000000], [0,10000], [0,1440],
+    [0,100000000], [0,500000000]];
+  return <form className="stack" onSubmit={(event) => {
+    event.preventDefault();
+    const {root: _root, paused: _paused, ...settings} = draft;
+    void act('policy', {...settings, allowed: allowed.split('\n').map((line) => line.trim()).filter(Boolean),
+      forbidden: forbidden.split('\n').map((line) => line.trim()).filter(Boolean)}, t('Protection settings saved.', '已保存保护设置。'));
+  }}>
+    <Panel title={t('Protection level', '保护等级')}>
+      <div className="mode-options">{(['observe','balanced','strict'] as const).map((mode, index) => <label key={mode} className={draft.mode === mode ? 'selected' : ''}>
+        <input name="mode" type="radio" checked={draft.mode === mode} onChange={() => setDraft({...draft, mode})}/>
+        <strong>{modeLabel(mode, t)}</strong><span>{[t('Record events and findings.', '记录事件和发现。'),
+          t('Notify and allow authorized repeat protection.', '发出提醒，并启用已授权的重复读取拦截。'),
+          t('Apply authorized scope and managed budget actions.', '执行已授权的范围与受管理预算策略。')][index]}</span>
+      </label>)}</div>
+      <div className="authorization">{([
+        ['authorizeRepeat', t('Authorize denial of confirmed redundant file reads', '授权拦截已确认的重复文件读取')],
+        ['authorizeScope', t('Authorize denial of out-of-scope apply_patch edits in Strict', '授权严格模式下拦截越界 apply_patch 改动')],
+        ['authorizeTestIntegrity', t('Authorize denial of confirmed test weakening in Strict', '授权严格模式下拦截已确认的测试弱化')],
+        ['authorizeInterrupt', t('Authorize interruption of managed turns at configured limits in Strict', '授权严格模式下中断达到预算的受管理任务')],
+      ] as const).map(([key, label]) => <label className="check-label" key={key}><input type="checkbox" checked={draft[key]}
+        onChange={(event) => setDraft({...draft, [key]: event.target.checked})}/>{label}</label>)}</div>
+    </Panel>
+    <Panel title={t('Workspace scope', '工作区范围')}>
+      <p>{t('Use one repository-relative directory or file per line. Empty allowed paths permit the workspace, subject to forbidden paths.', '每行一个仓库相对目录或文件。允许列表为空时，工作区内除禁止路径外均可修改。')}</p>
+      <div className="form-grid"><label>{t('Allowed paths', '允许路径')}<textarea rows={3} value={allowed} onChange={(e) => setAllowed(e.target.value)}/></label>
+        <label>{t('Forbidden paths', '禁止路径')}<textarea rows={3} value={forbidden} onChange={(e) => setForbidden(e.target.value)}/></label></div>
+    </Panel>
+    <Panel title={t('Thresholds and budgets', '阈值与预算')}>
+      <p>{t('Zero disables optional usage, time and file limits. A dependency budget of zero flags any new dependency.', '可选用量、时长和文件限制设为零时关闭。新增依赖预算设为零会标记所有新增依赖。')}</p>
+      <div className="budget-grid">{numberKeys.map((key, index) => <label key={key}>{labels[index]}<input type="number" value={draft[key]}
+        min={bounds[index][0]} max={bounds[index][1]} required onChange={(event) => setDraft({...draft, [key]: Number(event.target.value)})}/></label>)}</div>
+    </Panel>
+    <div className="actions"><button className="primary" disabled={busy}>{t('Save protection settings', '保存保护设置')}</button></div>
+  </form>;
+}
+
+function Managed({state, act, t, locale, busy}: Props) {
+  const agent = state.managed;
+  const [text, setText] = useState('');
+  const [model, setModel] = useState('');
+  const [resume, setResume] = useState('');
+  const [steer, setSteer] = useState('');
+  return <div className="stack">
+    <Panel title={t('Local Codex App Server', '本地 Codex App Server')} extra={<Pill tone={agent.connected ? 'positive' : ''}>{agent.connected ?
+      t('Connected', '已连接') : agent.connecting ? t('Connecting', '连接中') : t('Disconnected', '未连接')}</Pill>}>
+      <p>{t('Start or resume sessions created by Bgent using your existing Codex sign-in. Starting a turn uses your Codex allowance.', '使用已有的 Codex 登录身份，启动或恢复由 Bgent 创建的会话。启动任务会使用 Codex 额度。')}</p>
+      <div className="actions">{agent.connected ?
+        <button className="secondary" disabled={busy || agent.active} onClick={() => void act('disconnect')}>{t('Disconnect', '断开连接')}</button> :
+        <button className="primary" disabled={busy || !state.cli.version} onClick={() => void act('connect')}>{t('Connect App Server', '连接 App Server')}</button>}</div>
+      {agent.failure && <p role="alert" className="error-text">{agent.failure}</p>}
+    </Panel>
+    <Panel title={t('Official allowance', '官方额度')} extra={<button className="secondary" disabled={busy || !agent.connected} onClick={() => void act('quota')}>
+      <Icon name="refresh" size={16}/>{t('Refresh', '刷新')}</button>}>
+      {agent.windows.length ? <div className="quota-list">{agent.windows.map((row) => <div className="quota" key={row.poolId + row.kind}>
+        <span><strong>{row.pool}</strong> · {row.minutes == null ? row.kind : row.minutes + ' ' + t('min window', '分钟窗口')}</span>
+        <strong>{Math.max(0, 100 - row.used).toLocaleString(locale, {maximumFractionDigits: 1})}% {t('remaining', '剩余')}</strong>
+        <progress max={100} value={Math.max(0, Math.min(100, row.used))} aria-label={t('Allowance used', '额度用量')}/>
+        <small>{row.reset ? t('Resets', '重置时间') + ' ' + when(row.reset * 1000, locale) : t('Reset time unavailable', '重置时间未知')}</small>
+        {row.forecast && <small>{t('Estimated quota use', '估算额度消耗')} {number(row.forecast.percentPerHour, locale)} {t('percentage points/hour', '百分点/小时')}
+          {row.forecast.minutesToReserve != null && ' · ' + row.forecast.minutesToReserve + t(' min to reserve threshold', ' 分钟达到保留阈值')}</small>}
+      </div>)}</div> : <Empty>{t('Official quota unavailable. Connect and sign in through Codex to retrieve account windows.', '官方额度未知。请在 Codex 中登录并连接，以读取账号额度窗口。')}</Empty>}
+      {agent.quotaError && <p className="error-text">{agent.quotaError}</p>}
+      {agent.quotaAt && <p className="fine">{t('Last synchronized', '上次同步')} {when(agent.quotaAt, locale)} · {t('Account-wide use', '账号级用量')}</p>}
+    </Panel>
+    <Panel title={t('Managed task', '受管理任务')} extra={agent.active && <Pill tone="positive">{t('Running', '运行中')}</Pill>}>
+      <form className="form-grid" onSubmit={(event) => {event.preventDefault();
+        void act('run', {text, model, resume}, t('Managed turn submitted.', '受管理任务已提交。'));
+      }}>
+        <label>{t('Session', '会话')}<select value={resume} onChange={(e) => setResume(e.target.value)}><option value="">{t('New session', '新会话')}</option>
+          {agent.sessions.map((row) => <option key={row.id} value={row.id}>{when(row.at, locale)} {row.model ?? ''} · {row.id.slice(0, 8)}</option>)}</select></label>
+        <label>{t('Model', '模型')}<select value={model} onChange={(e) => setModel(e.target.value)}><option value="">{t('Codex default', 'Codex 默认')}</option>
+          {agent.models.map((entry) => <option key={entry.id} value={entry.id}>{entry.label}</option>)}</select></label>
+        <label className="span-all">{t('Task prompt', '任务提示词')}<textarea required rows={3} value={text} onChange={(e) => setText(e.target.value)} maxLength={24000}/></label>
+        <div className="actions span-all"><button className="primary" disabled={busy || !agent.connected || agent.active || !state.checkpoint}>
+          <Icon name="play" size={16}/>{t('Start managed turn', '启动受管理任务')}</button>
+          {agent.active && <button className="secondary danger" type="button" disabled={!agent.turn} onClick={() => void act('interrupt')}>{t('Interrupt turn', '中断任务')}</button>}
+          <button className="secondary" type="button" disabled={busy || !state.checkpoint} onClick={async () => {
+            const brief = await act<string>('brief', text);
+            if (brief) setText((current) => (current.trim() + '\n\n' + brief).trim().slice(0, 24000));
+          }}>{t('Add checkpoint brief', '加入检查点摘要')}</button>
+          {!state.checkpoint && <span className="fine">{t('Create a workspace checkpoint to start.', '先建立工作区检查点。')}</span>}</div>
+      </form>
+      {agent.active && <form className="steer" onSubmit={async (event) => {
+        event.preventDefault();
+        await act('steer', steer, t('Feedback sent to the managed turn.', '已向受管理任务发送纠偏。'));
+      }}>
+        <label>{t('Short corrective message', '简短纠偏消息')}<input required value={steer} maxLength={500} onChange={(e) => setSteer(e.target.value)}/></label>
+        <button className="secondary" disabled={busy || !agent.turn}>{t('Send feedback', '发送纠偏')}</button>
+      </form>}
+      {agent.approvals.map((approval) => <div className="approval" key={approval.id}>
+        <strong>{t('Codex requests an approval', 'Codex 请求人工审批')}</strong><p>{approval.reason || approval.method}</p>
+        {approval.command && <pre>{approval.command}</pre>}
+        {approval.cwd && <p className="path">{approval.cwd}</p>}
+        <div className="actions"><button className="secondary" onClick={() => void act('approve', {id: approval.id, accept: false})}>{t('Decline', '拒绝')}</button>
+          {approval.acceptable && <button className="primary" onClick={() => void act('approve', {id: approval.id, accept: true})}>{t('Approve once', '仅批准这一次')}</button>}</div>
+      </div>)}
+      {agent.message && <pre className="agent-output">{agent.message}</pre>}
+      <h3>{t('Official tokens for this managed turn', '本轮受管理任务的官方 Token')}</h3>
+      <UsageGrid usage={agent.usage} t={t} locale={locale}/>
+    </Panel>
+    <Panel title={t('Recent managed usage', '近期受管理用量')}>
+      {state.history.length ? <div className="history">{state.history.map((row) => <div key={row.turn}><time>{when(row.at, locale)}</time><strong>{number(row.tokens, locale)} tokens</strong></div>)}</div> :
+        <Empty>{t('Official token updates will appear here as they arrive.', '收到官方 Token 更新后会显示在这里。')}</Empty>}
+      {state.latestHookUsage && <><h3>{t('Most recent model receipt from Hooks', '最近一次 Hook 模型回执')}</h3>
+        <UsageGrid usage={state.latestHookUsage.usage} t={t} locale={locale}/></>}
+    </Panel>
+  </div>;
+}
+
+function App() {
+  const [state, setState] = useState<State>();
+  const [view, setView] = useState<View>('overview');
+  const [pending, setPending] = useState(0);
+  const [notice, setNotice] = useState<{text: string; error: boolean}>();
+  const refresh = useCallback(async () => {
+    if (!window.bgent) return;
+    const voice = await window.bgent.invoke('status');
+    if (voice.ok) setState(voice.result as State);
+    else setNotice({text: voice.error, error: true});
+  }, []);
+  useEffect(() => {
+    void refresh();
+    const id = window.setInterval(() => void refresh(), 2500);
+    return () => window.clearInterval(id);
+  }, [refresh]);
+  const zh = state?.policy.language === 'zh' ||
+    (state?.policy.language === 'system' && state.locale.toLowerCase().startsWith('zh'));
+  const t: Translate = (en, chinese) => zh ? chinese : en;
+  const locale = zh ? 'zh-CN' : 'en';
+  useEffect(() => {document.documentElement.lang = locale;}, [locale]);
+  const act: Act = async <T,>(name: string, input?: unknown, success?: string) => {
+    setPending((value) => value + 1);
+    setNotice(undefined);
+    try {
+      const response = await window.bgent.invoke(name, input);
+      if (!response.ok) throw Error(response.error);
+      if (success && response.result !== false) setNotice({text: success, error: false});
+      await refresh();
+      return response.result as T;
+    } catch (error) {
+      setNotice({text: error instanceof Error ? error.message : String(error), error: true});
+      return undefined;
+    } finally {
+      setPending((value) => value - 1);
+    }
+  };
+  const tabs: {id: View; icon: string; name: string; title: string; subtitle: string}[] = [
+    {id: 'overview', icon: 'home', name: t('Overview', '总览'), title: t('Supervision overview', '监督总览'), subtitle: t('Track Codex activity and review your workspace from one place.', '集中查看 Codex 活动与工作区状态。')},
+    {id: 'connections', icon: 'plug', name: t('Connections', '接入管理'), title: t('Codex connections', 'Codex 接入'), subtitle: t('Install official Hooks and check that events arrive.', '安装官方 Hooks 并验证事件接收。')},
+    {id: 'workspace', icon: 'folder', name: t('Workspace', '工作区'), title: t('Workspace checks', '工作区检查'), subtitle: t('Compare new work with your Git checkpoint and acceptance criteria.', '用 Git 检查点和验收标准核对本次变更。')},
+    {id: 'policy', icon: 'shield', name: t('Protection', '保护策略'), title: t('Protection rules', '保护策略'), subtitle: t('Set the limits and decide which actions Bgent can take.', '设置阈值并决定 Bgent 可执行的干预。')},
+    {id: 'managed', icon: 'terminal', name: t('Managed Codex', '受管理 Codex'), title: t('Managed Codex', '受管理 Codex'), subtitle: t('Manage Bgent-owned Codex sessions and inspect official usage.', '管理 Bgent 创建的会话并查看官方用量。')},
+    {id: 'activity', icon: 'activity', name: t('Activity', '活动'), title: t('Supervision activity', '监督活动'), subtitle: t('Review retained events, decisions, and their evidence.', '查看已留存的事件、决策和证据。')},
+  ];
+  const active = tabs.find((tab) => tab.id === view)!;
+  const props = state ? {state, act, t, locale, busy: pending > 0} : undefined;
+  return <div className="shell">
+    <aside className="rail">
+      <div className="brand"><Mark/><div><strong>Bgent</strong><span>Budget Guard Agent</span></div></div>
+      <nav aria-label={t('Main navigation', '主导航')}>{tabs.map((tab) => <button key={tab.id} aria-current={view === tab.id ? 'page' : undefined}
+        className={view === tab.id ? 'current' : ''} onClick={() => setView(tab.id)}><Icon name={tab.icon}/>{tab.name}</button>)}</nav>
+      <div className="rail-footer"><span className="rail-caption"><i/>{t('Local supervision', '本地监督')}</span><strong>Less waste.<br/>Better code.</strong><span className="version">{state ? 'v' + state.version : ''}</span></div>
+    </aside>
+    <main>
+      <header className="topbar"><div className="breadcrumb"><Icon name={active.icon} size={16}/><span>{active.name}</span></div>
+        {state && <div className="top-tools">
+          <select aria-label={t('Language', '语言')} value={state.policy.language}
+            onChange={(event) => void act('policy', {language: event.target.value as Language})}>
+            <option value="system">{t('System language', '跟随系统')}</option><option value="en">English</option><option value="zh">简体中文</option>
+          </select>
+          <button className={'secondary hold ' + (state.policy.paused ? 'paused' : '')} onClick={() => void act('policy', {paused: !state.policy.paused})}>
+            <Icon name={state.policy.paused ? 'play' : 'pause'} size={16}/>{state.policy.paused ? t('Resume', '恢复监督') : t('Pause', '暂停监督')}</button>
+        </div>}
+      </header>
+      <div className="body">
+        <div className="page-heading"><h1>{active.title}</h1><p>{active.subtitle}</p></div>
+        {!props && <Empty>{window.bgent ? t('Opening the local database…', '正在打开本地数据库…') : t('Open Bgent in its desktop window.', '请使用 Bgent 桌面程序打开。')}</Empty>}
+        {props && view === 'overview' && <Overview {...props} go={setView}/>}
+        {props && view === 'connections' && <Connections {...props}/>}
+        {props && view === 'workspace' && <Workspace key={state?.policy.root} {...props}/>}
+        {props && view === 'policy' && <Protection key={state?.policy.root + ':' + state?.policy.language} {...props}/>}
+        {props && view === 'managed' && <Managed {...props}/>}
+        {props && view === 'activity' && <Panel title={t('Audit log', '审计日志')} extra={<button className="secondary" disabled={pending > 0}
+          onClick={() => void act('report', undefined, t('Efficiency report exported.', '已导出效率报告。'))}>{t('Export efficiency report', '导出效率报告')}</button>}>
+          <ActivityTable {...props}/></Panel>}
+      </div>
+    </main>
+    {notice && <div className={'toast ' + (notice.error ? 'toast-error' : '')} role={notice.error ? 'alert' : 'status'}>
+      <Icon name={notice.error ? 'activity' : 'check'}/><span>{notice.text}</span><button aria-label={t('Dismiss', '关闭提示')} onClick={() => setNotice(undefined)}><Icon name="close" size={17}/></button>
+    </div>}
+  </div>;
+}
+
+createRoot(document.getElementById('root')!).render(<App/>);
+

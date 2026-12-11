@@ -1,0 +1,79 @@
+name: Build and verify Bgent
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            bundle: windows-x64
+          - os: macos-latest
+            bundle: macos-arm64
+          - os: macos-15-intel
+            bundle: macos-x64
+          - os: ubuntu-24.04
+            bundle: linux-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run benchmark
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm run dist
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - run: node --disable-warning=ExperimentalWarning scripts/desktop-smoke.mjs
+        if: runner.os == 'Windows'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bgent-${{ matrix.bundle }}
+          path: |
+            work/packages/*.exe
+            work/packages/*.dmg
+            work/packages/*.AppImage
+            work/packages/*.deb
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: desktop
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: bgent-*
+          path: release
+          merge-multiple: true
+      - name: Create checksums
+        working-directory: release
+        run: sha256sum ./* > SHA256SUMS
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" --json tagName >/dev/null 2>&1; then
+            echo "Release $TAG already exists."
+          else
+            gh release create "$TAG" release/* --verify-tag --draft --generate-notes
+          fi
+

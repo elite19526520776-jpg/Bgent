@@ -1,0 +1,197 @@
+import { readFileSync, realpathSync } from 'node:fs';
+import { comparePaths, editPaths, errorFingerprint, operation, readTextDigest, toolResult, workspaceFingerprint } from './tool-evidence.mjs';
+import { inspectTestPatch, useTestException } from './patch-guard.mjs';
+import { absoluteFile, inside } from './git.mjs';
+import { identityField, normalizeHook } from './agents.mjs';
+import { digest, get, logEvent, put, readPolicy, transaction } from './store.mjs';
+
+export const HOOK_EVENTS = ['SessionStart', 'SessionEnd', 'UserPromptSubmit', 'PreModelRequest',
+  'PostModelRequest', 'PreToolUse', 'PostToolUse', 'PreCompact', 'PostCompact', 'SubagentStart',
+  'SubagentStop', 'Stop', 'Interrupt'];
+
+const deny = (permissionDecisionReason) => ({
+  hookSpecificOutput: {hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason},
+});
+const denials = {
+  'blocked-repeat': 'Bgent: this file was already read and its contents have not changed. Reuse the prior result.',
+  'blocked-scope': 'Bgent: this patch touches a path outside the authorized task scope. Request a scope change from the user.',
+  'blocked-test-integrity': 'Bgent: this exact patch removes, suppresses or trivializes a test. Preserve the check or request a scoped exception.',
+};
+const responseFor = (code) => Object.hasOwn(denials, code) ? deny(denials[code]) : {};
+function stillAuthorized(code, policy) {
+  if (code === 'blocked-repeat') return policy.mode !== 'observe' && policy.authorizeRepeat;
+  if (code === 'blocked-scope') return policy.mode === 'strict' && policy.authorizeScope;
+  if (code === 'blocked-test-integrity') return policy.mode === 'strict' && policy.authorizeTestIntegrity;
+  return false;
+}
+
+function adaptiveThreshold(policy, progress) {
+  const complex = progress && (progress.partial || progress.changed > 8 || progress.dirty > 5);
+  const advancing = progress && progress.changed > 0 && Date.now() - progress.lastChange < 120_000;
+  return {threshold: Math.min(12, policy.repeat + (complex || advancing ? 1 : 0)),
+    reason: advancing ? 'active-progress' : complex ? 'complex-task' : 'standard'};
+}
+
+const key = (value) => typeof value === 'string' && value ? digest(value.slice(0, 500)) : '';
+const number = (object, a, b) => {
+  const value = object?.[a] ?? object?.[b];
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+};
+
+export function tokenCounts(data) {
+  return {
+    total: number(data, 'totalTokens', 'total_tokens'),
+    input: number(data, 'inputTokens', 'input_tokens'),
+    cached: number(data, 'cachedInputTokens', 'cached_input_tokens'),
+    output: number(data, 'outputTokens', 'output_tokens'),
+    reasoning: number(data, 'reasoningOutputTokens', 'reasoning_output_tokens'),
+  };
+}
+
+export function processHook(db, payload, installId = '', agent = 'codex') {
+  const value = normalizeHook(payload, agent);
+  const event = value?.hook_event_name;
+  if (!HOOK_EVENTS.includes(event) || typeof value.cwd !== 'string' || !value.session_id) return {};
+  const policy = readPolicy(db);
+  let cwd;
+  let root;
+  try {
+    cwd = realpathSync(value.cwd);
+    root = policy.root ? realpathSync(policy.root) : null;
+  } catch { return {}; }
+  if (!root || !inside(root, cwd)) return {};
+  const session = key(agent === 'codex' ? value.session_id : agent + '\0' + value.session_id);
+  const prompt = agent === 'claude-code' && db.prepare("SELECT id FROM events WHERE session=? AND event='UserPromptSubmit' ORDER BY id DESC LIMIT 1").get(session);
+  const context = {event, source: 'hook', session, turn: key(value.turn_id) || (prompt ? key(session + ':' + prompt.id) : '')};
+  const argumentsDigest = value.tool_input ? digest(JSON.stringify(value.tool_input)) : '';
+  const isTool = event === 'PreToolUse' || event === 'PostToolUse';
+  const op = isTool ? operation(value, root, cwd, agent) : null;
+  let state = '';
+  let contents = null;
+  try {
+    if (op?.kind === 'read') {
+      const bytes = readFileSync(op.target);
+      if (bytes.length <= 64 * 1024) {
+        const decoded = bytes.toString('utf8');
+        if (!decoded.includes('\uFFFD') && !decoded.includes('\0')) {
+          contents = decoded;
+          state = digest(bytes);
+        }
+      }
+    }
+    else if (op?.kind === 'test' || op?.kind === 'local') state = workspaceFingerprint(root);
+  } catch {}
+  const pre = event === 'PreToolUse';
+  const ident = key(value.tool_use_id);
+  const result = event === 'PostToolUse' ? toolResult(value.tool_response) : null;
+  let edits = pre && value.tool_name === 'apply_patch'
+    ? editPaths(value.tool_input?.command, root, cwd) : [];
+  if (pre && agent === 'claude-code' && typeof value.edit_path === 'string') {
+    const edit = absoluteFile(root, cwd, value.edit_path);
+    edits = edit ? [edit.path, edit.canonicalPath] : ['[outside workspace]'];
+  }
+  let protectedTest = null;
+  if (edits.length && value.tool_name === 'apply_patch') {
+    try { protectedTest = inspectTestPatch(value.tool_input.command, root, cwd); }
+    catch { protectedTest = {uncertain: true}; }
+  }
+  const modelUsage = event === 'PostModelRequest' && value.token_usage ? tokenCounts(value.token_usage) : null;
+  const status = ['completed', 'failed', 'cancelled'].includes(value.status) ? value.status : null;
+  const summary = { agent, tool: isTool ? (['Bash', 'apply_patch', 'Read', 'Edit', 'Write', 'NotebookEdit'].includes(value.tool_name) ? value.tool_name : 'other') : undefined,
+    operation: op?.kind, status: status ?? undefined, usage: modelUsage ?? undefined };
+  const fingerprint = op?.fingerprint ?? argumentsDigest;
+
+  return transaction(db, () => {
+    const current = readPolicy(db);
+    if (installId && current[identityField(agent)] !== installId) return {};
+    if (current.root !== policy.root) return {};
+    const managed = agent === 'codex' && installId && get(db, 'managed-threads', []).some((item) => item.id === value.session_id);
+    if (installId && !managed) put(db, 'hook-seen-' + installId, {at: Date.now(), event, agent});
+    if (current.paused) return {};
+    if (modelUsage) put(db, 'hook-usage', {usage: modelUsage, at: Date.now()});
+    const progress = isTool ? get(db, 'task-progress') : null;
+    const epoch = op?.kind === 'test' ? progress?.at : null;
+    const scopedSession = key([context.session, key(value.agent_id), root, cwd, epoch ?? ''].join('\0'));
+    const seen = ident && db.prepare('SELECT code FROM events WHERE session IN (?,?) AND turn=? AND event=? AND ident=? ORDER BY id DESC LIMIT 1')
+      .get(context.session, scopedSession, context.turn, event, ident);
+    if (seen) return stillAuthorized(seen.code, current) ? responseFor(seen.code) : {};
+    const task = edits.length ? get(db, 'checkpoint-scope') : null;
+    const policyScope = edits.find((path) => !comparePaths(path, current) || (task && !comparePaths(path, task)));
+    if (policyScope && stillAuthorized('blocked-scope', current)) {
+      logEvent(db, {...context, ident, code: 'blocked-scope', details: {agent, path: policyScope}});
+      return responseFor('blocked-scope');
+    }
+    if (protectedTest?.reason) {
+      const workspace = digest(root);
+      const taskEpoch = progress?.at ?? null;
+      const enabled = current.mode === 'strict' && current.authorizeTestIntegrity;
+      const excepted = enabled && useTestException(db, context, protectedTest, workspace, taskEpoch);
+      const code = excepted ? 'test-exception-used' : enabled ? 'blocked-test-integrity' : 'review-test-integrity';
+      logEvent(db, {...context, ident, code, state: protectedTest.state, fingerprint: protectedTest.fingerprint,
+        details: {agent, path: protectedTest.path, reason: protectedTest.reason, workspace, task: taskEpoch, scopePath: policyScope}});
+      return responseFor(code);
+    }
+    if (policyScope) {
+      logEvent(db, {...context, ident, code: 'scope', details: {agent, path: policyScope}});
+      return {};
+    }
+    if (protectedTest?.uncertain && current.mode === 'strict' && current.authorizeTestIntegrity) {
+      logEvent(db, {...context, ident, code: 'patch-unverified', details: {reason: 'ambiguous-test-patch'}});
+      return {};
+    }
+    if (!op || !state || !context.turn) {
+      const promptKey = event === 'UserPromptSubmit' ? key(value.prompt) : '';
+      const duplicate = promptKey && db.prepare('SELECT 1 FROM events WHERE session=? AND event=? AND fingerprint=? LIMIT 1')
+        .get(context.session, event, promptKey);
+      logEvent(db, {...context, ident, code: duplicate ? 'repeat-prompt' : '', fingerprint: promptKey, details: summary});
+      return {};
+    }
+    const evidenceContext = {...context, session: scopedSession, ident, fingerprint, state};
+    const cutoff = Date.now() - 20 * 60_000;
+    const history = epoch
+      ? db.prepare("SELECT code,details FROM events WHERE session=? AND event='PostToolUse' AND fingerprint=? AND state=? AND at>=? ORDER BY id DESC LIMIT 12")
+        .all(scopedSession, fingerprint, state, cutoff)
+      : db.prepare("SELECT code,details FROM events WHERE session=? AND turn=? AND event='PostToolUse' AND fingerprint=? AND state=? AND at>=? ORDER BY id DESC LIMIT 12")
+        .all(scopedSession, context.turn, fingerprint, state, cutoff);
+    const successfulReads = history.filter((row) => row.code === 'read-ok' && JSON.parse(row.details).verified === true).length;
+    const adaptive = adaptiveThreshold(current, progress);
+    let code = '';
+    if (pre && op.kind === 'read' && successfulReads >= adaptive.threshold) {
+      const interventions = db.prepare("SELECT COUNT(*) AS n,MAX(at) AS last FROM events WHERE turn=? AND code='blocked-repeat'")
+        .get(context.turn);
+      const authorized = current.mode !== 'observe' && current.authorizeRepeat &&
+        interventions.n < current.maxInterventions && (!interventions.last || Date.now() - interventions.last >= current.cooldownSeconds * 1000);
+      code = authorized ? 'blocked-repeat' : 'repeat-read';
+    } else if (pre && op.kind !== 'read' && history.length >= adaptive.threshold) {
+      code = 'repeat-operation';
+    } else if (!pre && op.kind === 'read' && ident && contents != null && (!result || result.code === 0)) {
+      const receipt = db.prepare("SELECT code FROM events WHERE session=? AND turn=? AND event='PreToolUse' AND ident=? AND fingerprint=? AND state=? AND at>=?")
+        .get(scopedSession, context.turn, ident, fingerprint, state, cutoff);
+      // Codex unified_exec can deliver the model-facing stdout without an exit
+      // code. Full matching bytes prove delivery while the exit stays unknown.
+      const output = result?.code === 0 ? result.output
+        : (!result && agent === 'codex' && typeof value.tool_response === 'string' && contents.length ? value.tool_response : null);
+      if (receipt && !Object.hasOwn(denials, receipt.code) && output != null && readTextDigest(output) === readTextDigest(contents)) {
+        code = 'read-ok';
+        summary.verified = true;
+        summary.exitCode = result?.code ?? null;
+      }
+    } else if (!pre && result?.code > 0) {
+      const error = errorFingerprint(result.output);
+      const failures = error ? history.findIndex((row) => JSON.parse(row.details).error !== error) : 0;
+      const consecutive = failures < 0 ? history.length + 1 : failures + 1;
+      code = consecutive === current.failures ? 'repeat-error' : 'tool-failure';
+      summary.error = error;
+      summary.failures = consecutive;
+      summary.checkpointScoped = Boolean(epoch);
+    }
+    if (code === 'repeat-read' || code === 'repeat-operation' || code === 'blocked-repeat') {
+      summary.matches = op.kind === 'read' ? successfulReads : history.length;
+      summary.threshold = adaptive.threshold;
+      summary.adaptiveReason = adaptive.reason;
+    }
+    logEvent(db, {...evidenceContext, code, details: summary});
+    return responseFor(code);
+  });
+}
+
