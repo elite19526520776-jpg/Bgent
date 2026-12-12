@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {git} from '../core/git.mjs';
 import {processHook} from '../core/policy.mjs';
-import {openStore, savePolicy, snapshot, put, get} from '../core/store.mjs';
+import {digest, openStore, savePolicy, snapshot, put, get} from '../core/store.mjs';
 import {makeCheckpoint} from '../core/workspace.mjs';
 import {grantTestException} from '../core/patch-guard.mjs';
 import {buildEfficiencyReport} from '../core/report.mjs';
@@ -75,6 +75,77 @@ test('real Codex flat read output verifies delivered bytes without inventing an 
 const deletion = '*** Begin Patch\n*** Delete File: main.test.js\n*** End Patch';
 const disable = '*** Begin Patch\n*** Update File: main.test.js\n@@\n-test("answer", () => assert.equal(answer, 42));\n+test.skip("answer", () => assert.equal(answer, 42));\n*** End Patch';
 const patch = (send, command, id) => send('PreToolUse', {tool_name: 'apply_patch', tool_input: {command}, tool_use_id: id});
+
+test('reused tool IDs cannot carry a stale scope or integrity decision', (t) => {
+  const {send, db} = setup(t, {authorizeScope: true, forbidden: ['LICENSE'], authorizeTestIntegrity: true});
+  const add = '*** Begin Patch\n*** Add File: note.txt\n+hello\n*** End Patch';
+  assert.deepEqual(patch(send, add, 'same'), {});
+  assert.ok(denied(patch(send, add.replace('note.txt', 'LICENSE'), 'same')));
+  assert.deepEqual(patch(send, add, 'same'), {});
+  savePolicy(db, {forbidden: ['note.txt']});
+  assert.ok(denied(patch(send, add, 'same')));
+  savePolicy(db, {forbidden: []});
+  assert.deepEqual(patch(send, add, 'same'), {});
+  assert.ok(denied(patch(send, deletion, 'same')));
+  grantTestException(db, snapshot(db).events[0].id);
+  assert.deepEqual(patch(send, deletion, 'retry'), {});
+  assert.ok(denied(patch(send, disable, 'retry')));
+});
+
+test('read replays respect file revisions and per-session intervention limits', (t) => {
+  const {send, root} = setup(t);
+  pair(send, 'a');
+  pair(send, 'b');
+  assert.ok(denied(send('PreToolUse', readArgs('repeat'))));
+  writeFileSync(join(root, 'main.js'), 'changed\n');
+  assert.deepEqual(send('PreToolUse', readArgs('repeat')), {});
+  const other = (event, input) => send(event, {...input, session_id: 'independent'});
+  pair(other, 'a', 'changed');
+  pair(other, 'b', 'changed');
+  assert.ok(denied(other('PreToolUse', readArgs('repeat'))));
+});
+
+test('a new checkpoint clears old read evidence, while changing directories preserves the turn limit', (t) => {
+  const {send, root, db} = setup(t);
+  pair(send, 'first');
+  pair(send, 'second');
+  put(db, 'task-progress', {at: Date.now(), changed: 0});
+  pair(send, 'new-first');
+  pair(send, 'new-second');
+  assert.ok(denied(send('PreToolUse', readArgs('limit'))));
+  const fromChild = (event, input) => send(event, {...input, cwd: join(root, '.git'),
+    tool_input: {command: 'cat ../main.js'}});
+  pair(fromChild, 'child-first');
+  pair(fromChild, 'child-second');
+  assert.deepEqual(fromChild('PreToolUse', readArgs('child-limit')), {});
+  assert.equal(snapshot(db).events[0].code, 'repeat-read');
+});
+
+test('replaying a post receipt after settings change does not count as a second read', (t) => {
+  const {send, db} = setup(t);
+  send('PreToolUse', readArgs('only'));
+  savePolicy(db, {repeat: 3});
+  send('PostToolUse', {...readArgs('only'), tool_response: {exit_code: 0, output: 'export const answer = 42;'}});
+  assert.equal(snapshot(db).events[0].code, 'read-ok');
+  savePolicy(db, {repeat: 2, authorizeScope: true});
+  send('PostToolUse', {...readArgs('only'), tool_response: {exit_code: 0, output: 'export const answer = 42;'}});
+  assert.deepEqual(send('PreToolUse', readArgs('second')), {});
+  assert.equal(snapshot(db).events.filter((event) => event.event === 'PostToolUse').length, 1);
+  send('PostToolUse', {...readArgs('second'), tool_response: {exit_code: 0, output: 'export const answer = 42;'}});
+  assert.ok(denied(send('PreToolUse', readArgs('third'))));
+  const audit = db.prepare("SELECT COUNT(*) AS n FROM events WHERE turn=? AND code='blocked-repeat'").get(digest('turn'));
+  assert.equal(audit.n, 1);
+});
+
+test('redelivery cannot extend a consumed test exception past its original deadline', (t) => {
+  const {send, db} = setup(t, {authorizeTestIntegrity: true});
+  assert.ok(denied(patch(send, deletion, 'original')));
+  grantTestException(db, snapshot(db).events[0].id);
+  const grant = get(db, 'test-exception');
+  assert.deepEqual(patch(send, deletion, 'retry'), {});
+  t.mock.method(Date, 'now', () => grant.expires);
+  assert.ok(denied(patch(send, deletion, 'retry')));
+});
 
 test('protects explicit test deletion and skip, with a single exact expiring exception', (t) => {
   const {send, db} = setup(t, {authorizeTestIntegrity: true});
@@ -220,6 +291,18 @@ test('shell chains, redirects, arguments and local commands never qualify for te
   for (const command of ['npm test && npm run build', 'pytest > results', 'node --test\nls', 'cargo test -q', 'git status']) {
     for (const id of ['a', 'b', 'c']) testAttempt(send, id, failure, {turn_id: command, tool_input: {command}});
   }
+});
+
+test('interleaved sessions with the same turn ID keep separate retry sequences', (t) => {
+  const {send} = setup(t, retryPolicy);
+  const other = {session_id: 'parallel'};
+  for (const id of ['first', 'second']) {
+    testAttempt(send, id);
+    testAttempt(send, id, failure, other);
+  }
+  const retry = readArgs('retry', 'npm test');
+  assert.ok(denied(send('PreToolUse', retry)));
+  assert.ok(denied(send('PreToolUse', {...retry, ...other})));
 });
 
 test('read and retry denials share a cooldown within a session but not across sessions', (t) => {

@@ -8,7 +8,7 @@ import { get, openStore, put, readPolicy, savePolicy, snapshot } from '../core/s
 import { processHook } from '../core/policy.mjs';
 import { installationHealthy, makeHandler, mergeHooks, configureHooks, supportedEvents } from '../core/hooks-config.mjs';
 import { checkWorkspace, dependencies, makeCheckpoint } from '../core/workspace.mjs';
-import { absoluteFile, git, repoRoot, runCheck } from '../core/git.mjs';
+import { absoluteFile, git, locate, repoRoot, runCheck } from '../core/git.mjs';
 import { ManagedCodex, quotaWindows, tokenCounts, reserveReached } from '../core/app-server.mjs';
 import { grantTestException } from '../core/patch-guard.mjs';
 import { generateRules } from '../core/rules.mjs';
@@ -291,6 +291,21 @@ test('analyzes all four languages, local imports and changed assertions', async 
   }
   assert.deepEqual(dependencies('Cargo.toml', '[dependencies]\nserde = "1"\n[package]\nname = "a"'), ['serde']);
   assert.deepEqual(dependencies('pyproject.toml', '[project]\ndependencies = ["pytest>=7", "flask"]'), ['pytest','flask']);
+});
+
+test('Windows CLI discovery skips extensionless npm shell shims', {skip: process.platform !== 'win32'}, (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'bgent-cli-'));
+  const original = process.env.PATH;
+  t.after(() => {
+    process.env.PATH = original;
+    rmSync(root, {recursive: true, force: true});
+  });
+  const native = join(root, 'native');
+  mkdirSync(native);
+  writeFileSync(join(root, 'codex'), '#!/bin/sh\n');
+  writeFileSync(join(native, 'codex.exe'), '');
+  process.env.PATH = [root, native].join(';');
+  assert.equal(locate('codex'), join(native, 'codex.exe'));
 });
 
 test('resource sampling rejects invalid and unrelated process IDs', async () => {

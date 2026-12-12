@@ -213,10 +213,10 @@ export function grantTestException(db, id) {
 
 export function useTestException(db, context, evidence, workspace, task) {
   const grant = get(db, 'test-exception');
-  if (!grant || grant.expires < Date.now() || grant.workspace !== workspace || grant.task !== task ||
+  if (!grant || !(grant.expires > Date.now()) || grant.workspace !== workspace || grant.task !== task ||
     grant.session !== context.session || grant.turn !== context.turn ||
     grant.fingerprint !== evidence.fingerprint || grant.state !== evidence.state) return false;
   put(db, 'test-exception', null);
-  return true;
+  return grant.expires;
 }
 

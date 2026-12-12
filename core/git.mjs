@@ -3,7 +3,8 @@ import { lstatSync, realpathSync, statSync } from 'node:fs';
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep, extname, win32 } from 'node:path';
 
 export function locate(name) {
-  const candidates = process.platform === 'win32' ? [name + '.exe', name] : [name];
+  // Windows npm shims without an extension are shell scripts, not native executables.
+  const candidate = process.platform === 'win32' ? name + '.exe' : name;
   const path = process.env.PATH ?? Object.entries(process.env).find(([key]) => key.toUpperCase() === 'PATH')?.[1] ?? '';
   const directories = path.split(delimiter);
   if (name === 'git' && process.platform === 'win32') {
@@ -14,10 +15,8 @@ export function locate(name) {
   for (const directory of directories) {
     const clean = directory.replace(/^"|"$/g, '');
     if (!isAbsolute(clean)) continue;
-    for (const candidate of candidates) {
-      const executable = resolve(clean, candidate);
-      try { if (statSync(executable).isFile()) return executable; } catch {}
-    }
+    const executable = resolve(clean, candidate);
+    try { if (statSync(executable).isFile()) return executable; } catch {}
   }
   return null;
 }

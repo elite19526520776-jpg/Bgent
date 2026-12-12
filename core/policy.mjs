@@ -36,23 +36,24 @@ function withinRepeatLimit(db, context, policy) {
 
 // Reconstruct adjacent receipt pairs, including mismatches. Filtering to just
 // matching failures would silently bridge edits, successes and missing receipts.
-function repeatedTestFailure(db, attempt, owner, threshold, cutoff) {
+function repeatedTestFailure(db, attempt, receiptKey, owner, threshold, cutoff) {
   const rows = db.prepare(
     "SELECT at,session,event,ident,fingerprint,state,code,details FROM events WHERE " +
-    "(source='hook' AND turn=? AND event IN ('PreToolUse','PostToolUse')) OR " +
+    "(source='hook' AND turn=? AND event IN ('PreToolUse','PostToolUse') " +
+    "AND COALESCE(json_extract(details,'$.owner'),session)=?) OR " +
     "(session=? AND event IN ('SessionStart','UserPromptSubmit','PreCompact','PostCompact','Stop','Interrupt')) OR " +
     "(source='local' AND event='policy') ORDER BY id DESC LIMIT ?"
-  ).all(attempt.turn, owner, threshold * 2);
+  ).all(attempt.turn, owner, owner, threshold * 2);
   if (rows.length !== threshold * 2 || rows.some((row) => row.at < cutoff || row.session !== attempt.session ||
     row.state !== attempt.state || row.fingerprint !== attempt.fingerprint)) return false;
-  const seen = new Set([attempt.ident]);
+  const seen = new Set([receiptKey]);
   let failure;
   for (let i = 0; i < rows.length; i += 2) {
     const post = rows[i];
     const pre = rows[i + 1];
-    if (post.event !== 'PostToolUse' || pre.event !== 'PreToolUse' || !pre.ident || pre.ident !== post.ident ||
-      seen.has(pre.ident) || Object.hasOwn(denials, pre.code)) return false;
-    seen.add(pre.ident);
+    if (post.event !== 'PostToolUse' || pre.event !== 'PreToolUse' || !post.ident ||
+      JSON.parse(pre.details).receiptKey !== post.ident || seen.has(post.ident) || Object.hasOwn(denials, pre.code)) return false;
+    seen.add(post.ident);
     const {failureDigest} = JSON.parse(post.details);
     if (!failureDigest || (failure && failure !== failureDigest)) return false;
     failure = failureDigest;
@@ -67,7 +68,7 @@ function adaptiveThreshold(policy, progress) {
     reason: advancing ? 'active-progress' : complex ? 'complex-task' : 'standard'};
 }
 
-const key = (value) => typeof value === 'string' && value ? digest(value.slice(0, 500)) : '';
+const key = (value) => typeof value === 'string' && value ? digest(value) : '';
 const number = (object, a, b) => {
   const value = object?.[a] ?? object?.[b];
   return Number.isSafeInteger(value) && value >= 0 ? value : null;
@@ -88,6 +89,7 @@ export function processHook(db, payload, installId = '', agent = 'codex') {
   const event = value?.hook_event_name;
   if (!HOOK_EVENTS.includes(event) || typeof value.cwd !== 'string' || !value.session_id) return {};
   const policy = readPolicy(db);
+  if (installId && policy[identityField(agent)] !== installId) return {};
   const cwd = physicalPath(value.cwd);
   const root = physicalPath(policy.root);
   if (!root || !cwd || !inside(root, cwd)) return {};
@@ -113,7 +115,7 @@ export function processHook(db, payload, installId = '', agent = 'codex') {
     else if (op?.kind === 'test' || op?.kind === 'local') state = workspaceFingerprint(root);
   } catch {}
   const pre = event === 'PreToolUse';
-  const ident = key(value.tool_use_id);
+  const toolId = key(value.tool_use_id);
   const result = event === 'PostToolUse' ? toolResult(value.tool_response) : null;
   let edits = pre && value.tool_name === 'apply_patch'
     ? editPaths(value.tool_input?.command, root, cwd) : [];
@@ -141,16 +143,25 @@ export function processHook(db, payload, installId = '', agent = 'codex') {
     if (current.paused) return {};
     if (modelUsage) put(db, 'hook-usage', {usage: modelUsage, at: Date.now()});
     const progress = isTool ? get(db, 'task-progress') : null;
-    const epoch = op?.kind === 'test' ? progress?.at : null;
-    const scopedSession = digest([context.session, key(value.agent_id), root, cwd, epoch ?? ''].join('\0'));
-    const seen = ident && db.prepare('SELECT code,state,fingerprint,at FROM events WHERE session IN (?,?) AND turn=? AND event=? AND ident=? ORDER BY id DESC LIMIT 1')
-      .get(context.session, scopedSession, context.turn, event, ident);
-    const cutoff = Date.now() - 20 * 60_000;
-    if ((seen?.code === 'blocked-test-retry' || seen?.code === 'blocked-repeat') &&
-      (seen.state !== state || seen.fingerprint !== fingerprint || seen.at < cutoff || !current.maxInterventions)) return {};
-    if (seen) return stillAuthorized(seen.code, current) ? responseFor(seen.code) : {};
+    const epoch = progress?.at ?? null;
+    const scopedSession = digest(JSON.stringify([context.session, key(value.agent_id), root, cwd, epoch]));
     const task = edits.length ? get(db, 'checkpoint-scope') : null;
     const policyScope = edits.find((path) => !comparePaths(path, current) || (task && !comparePaths(path, task)));
+    // A redelivered hook is equivalent only while its decision inputs still match.
+    const receiptKey = toolId && digest(JSON.stringify([toolId, scopedSession, value.tool_name, argumentsDigest, state]));
+    const adaptive = adaptiveThreshold(current, progress);
+    const ident = pre && toolId ? digest(JSON.stringify([
+      receiptKey, edits, policyScope, protectedTest?.state, protectedTest?.reason, protectedTest?.uncertain,
+      current.mode, current.authorizeScope, current.authorizeTestIntegrity, current.authorizeRepeat,
+      adaptive.threshold, current.authorizeRetryGuard, current.failures, current.maxInterventions, current.cooldownSeconds,
+    ])) : receiptKey;
+    const cutoff = Date.now() - 20 * 60_000;
+    const hasEvidence = op && state && context.turn;
+    const seen = ident && db.prepare('SELECT code,details FROM events WHERE session=? AND turn=? AND event=? AND ident=? AND at>=? ORDER BY id DESC LIMIT 1')
+      .get(hasEvidence ? scopedSession : context.session, context.turn, event, ident, cutoff);
+    if (seen && (seen.code !== 'test-exception-used' || JSON.parse(seen.details).expires > Date.now())) {
+      return stillAuthorized(seen.code, current) ? responseFor(seen.code) : {};
+    }
     if (policyScope && stillAuthorized('blocked-scope', current)) {
       logEvent(db, {...context, ident, code: 'blocked-scope', details: {agent, path: policyScope}});
       return responseFor('blocked-scope');
@@ -159,10 +170,11 @@ export function processHook(db, payload, installId = '', agent = 'codex') {
       const workspace = digest(root);
       const taskEpoch = progress?.at ?? null;
       const enabled = current.mode === 'strict' && current.authorizeTestIntegrity;
-      const excepted = enabled && useTestException(db, context, protectedTest, workspace, taskEpoch);
-      const code = excepted ? 'test-exception-used' : enabled ? 'blocked-test-integrity' : 'review-test-integrity';
+      const expires = enabled && useTestException(db, context, protectedTest, workspace, taskEpoch);
+      const code = expires ? 'test-exception-used' : enabled ? 'blocked-test-integrity' : 'review-test-integrity';
       logEvent(db, {...context, ident, code, state: protectedTest.state, fingerprint: protectedTest.fingerprint,
-        details: {agent, path: protectedTest.path, reason: protectedTest.reason, workspace, task: taskEpoch, scopePath: policyScope}});
+        details: {agent, path: protectedTest.path, reason: protectedTest.reason, workspace, task: taskEpoch,
+          scopePath: policyScope, expires: expires || undefined}});
       return responseFor(code);
     }
     if (policyScope) {
@@ -173,7 +185,7 @@ export function processHook(db, payload, installId = '', agent = 'codex') {
       logEvent(db, {...context, ident, code: 'patch-unverified', details: {reason: 'ambiguous-test-patch'}});
       return {};
     }
-    if (!op || !state || !context.turn) {
+    if (!hasEvidence) {
       const promptKey = event === 'UserPromptSubmit' ? key(value.prompt) : '';
       const duplicate = promptKey && db.prepare('SELECT 1 FROM events WHERE session=? AND event=? AND fingerprint=? LIMIT 1')
         .get(context.session, event, promptKey);
@@ -181,28 +193,31 @@ export function processHook(db, payload, installId = '', agent = 'codex') {
       return {};
     }
     const evidenceContext = {...context, session: scopedSession, ident, fingerprint, state};
-    const history = epoch
+    // Preserve the owning session for ordering when evidence is scoped to a directory.
+    summary.owner = context.session;
+    if (pre && (op.kind === 'read' || op.standalone)) summary.receiptKey = receiptKey;
+    const acrossTurns = op.kind === 'test' && epoch !== null;
+    const history = acrossTurns
       ? db.prepare("SELECT code,details FROM events WHERE session=? AND event='PostToolUse' AND fingerprint=? AND state=? AND at>=? ORDER BY id DESC LIMIT 12")
         .all(scopedSession, fingerprint, state, cutoff)
       : db.prepare("SELECT code,details FROM events WHERE session=? AND turn=? AND event='PostToolUse' AND fingerprint=? AND state=? AND at>=? ORDER BY id DESC LIMIT 12")
         .all(scopedSession, context.turn, fingerprint, state, cutoff);
     const successfulReads = history.filter((row) => row.code === 'read-ok' && JSON.parse(row.details).verified === true).length;
-    const adaptive = adaptiveThreshold(current, progress);
     let code = '';
     if (pre && op.kind === 'read' && successfulReads >= adaptive.threshold) {
       const authorized = stillAuthorized('blocked-repeat', current) && withinRepeatLimit(db, context, current);
       code = authorized ? 'blocked-repeat' : 'repeat-read';
     } else if (pre && op.standalone && ident && stillAuthorized('blocked-test-retry', current) &&
       history.length >= current.failures && withinRepeatLimit(db, context, current) &&
-      repeatedTestFailure(db, evidenceContext, context.session, current.failures, cutoff)) {
+      repeatedTestFailure(db, evidenceContext, receiptKey, context.session, current.failures, cutoff)) {
       code = 'blocked-test-retry';
       summary.matches = current.failures;
       summary.threshold = current.failures;
     } else if (pre && op.kind !== 'read' && history.length >= adaptive.threshold) {
       code = 'repeat-operation';
     } else if (!pre && op.kind === 'read' && ident && contents != null && (!result || result.code === 0)) {
-      const receipt = db.prepare("SELECT code FROM events WHERE session=? AND turn=? AND event='PreToolUse' AND ident=? AND fingerprint=? AND state=? AND at>=?")
-        .get(scopedSession, context.turn, ident, fingerprint, state, cutoff);
+      const receipt = db.prepare("SELECT code FROM events WHERE session=? AND turn=? AND event='PreToolUse' AND fingerprint=? AND state=? AND at>=? AND json_extract(details,'$.receiptKey')=? ORDER BY id DESC LIMIT 1")
+        .get(scopedSession, context.turn, fingerprint, state, cutoff, receiptKey);
       // Codex unified_exec can deliver the model-facing stdout without an exit
       // code. Full matching bytes prove delivery while the exit stays unknown.
       const output = result?.code === 0 ? result.output
@@ -219,13 +234,12 @@ export function processHook(db, payload, installId = '', agent = 'codex') {
       code = consecutive === current.failures ? 'repeat-error' : 'tool-failure';
       summary.error = error;
       summary.failures = consecutive;
-      summary.checkpointScoped = Boolean(epoch);
+      summary.checkpointScoped = acrossTurns;
       if (op.standalone && error) {
         summary.exitCode = value.tool_response?.inferredExit ? null : result.code;
         summary.failureDigest = failedTestDigest(value, result);
       }
     }
-    if (code === 'blocked-repeat' || code === 'blocked-test-retry') summary.owner = context.session;
     if (code === 'repeat-read' || code === 'repeat-operation' || code === 'blocked-repeat') {
       summary.matches = op.kind === 'read' ? successfulReads : history.length;
       summary.threshold = adaptive.threshold;
