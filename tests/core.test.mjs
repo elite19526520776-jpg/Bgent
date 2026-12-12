@@ -201,6 +201,22 @@ test('a valid hook command writes protocol JSON and receives real stdin without 
   assert.equal(readPolicy(db).hookId, 'installation');
 });
 
+test('a cloned settings form omits internal hook identities and preserves both listeners on save', (t) => {
+  const {db} = fixture(t);
+  savePolicy(db, {hookId: 'one', claudeHookId: 'two'});
+  for (const [key, id] of [['installation', 'one'], ['claude-installation', 'two']]) {
+    put(db, key, {events: []});
+    put(db, 'hook-seen-' + id, {at: 42});
+  }
+  const {root, paused, ...settings} = structuredClone(snapshot(db).policy);
+  assert.ok(!Object.hasOwn(settings, 'hookId') && !Object.hasOwn(settings, 'claudeHookId'));
+  savePolicy(db, {...settings, mode: 'strict', authorizeRepeat: true});
+  const updated = snapshot(db);
+  assert.equal(updated.policy.authorizeRepeat, true);
+  assert.equal(updated.listener.at, 42);
+  assert.equal(updated.claudeListener.at, 42);
+});
+
 test('repeated failures use workspace content and reset after relevant changes', (t) => {
   const {db, repo} = fixture(t);
   savePolicy(db, {root: repo, mode: 'strict', failures: 2, authorizeRepeat: true});
