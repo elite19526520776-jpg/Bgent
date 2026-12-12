@@ -43,6 +43,7 @@ export function Stream({events, t}: {events: Activity[]; t: Translate}) {
 const messages: Record<string, [string, string]> = {
   'repeat-read': ['Repeated read of unchanged content', '重复读取未变更的内容'],
   'blocked-repeat': ['Redundant read declined', '已拦截重复读取'],
+  'blocked-test-retry': ['Repeated failing test declined', '已拦截重复失败的测试'],
   'repeat-operation': ['Repeated local operation', '重复的本地操作'],
   'repeat-error': ['Same failure on unchanged inputs', '输入未变更时重复失败'],
   'tool-failure': ['Tool reported failure', '工具报告失败'],

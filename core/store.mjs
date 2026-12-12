@@ -5,7 +5,7 @@ import { dirname } from 'node:path';
 import { physicalPath } from './git.mjs';
 
 const defaults = {
-  mode: 'observe', paused: false, authorizeRepeat: false, authorizeScope: false, authorizeTestIntegrity: false,
+  mode: 'observe', paused: false, authorizeRepeat: false, authorizeRetryGuard: false, authorizeScope: false, authorizeTestIntegrity: false,
   authorizeInterrupt: false, root: '', hookId: '', claudeHookId: '', repeat: 3, failures: 3, maxInterventions: 1,
   cooldownSeconds: 90, allowed: [], forbidden: [], maxFiles: 20, maxDeps: 2,
   reserve: 0, maxTokens: 0, maxRequests: 0, maxMinutes: 0, dailyTokens: 0, weeklyTokens: 0,
@@ -112,7 +112,9 @@ export function logEvent(db, {source = 'local', event, session = '', turn = '', 
 }
 
 export function snapshot(db) {
-  const policy = readPolicy(db);
+  // Structured cloning preserves keys whose value is undefined. Omit the
+  // internal IDs entirely so saving the form sends only editable preferences.
+  const {hookId, claudeHookId, ...policy} = readPolicy(db);
   const install = get(db, 'installation');
   const claude = get(db, 'claude-installation');
   const events = db.prepare('SELECT id,at,source,event,session,turn,code,details FROM events ORDER BY id DESC LIMIT 100')
@@ -123,16 +125,16 @@ export function snapshot(db) {
   const history = db.prepare('SELECT turn,at,tokens,details FROM managed_usage ORDER BY at DESC LIMIT 30').all()
     .map((row) => ({...row, details: JSON.parse(row.details)}));
   return {
-    policy: {...policy, hookId: undefined, claudeHookId: undefined}, events, totals, check, history,
+    policy, events, totals, check, history,
     checkpoint: checkpoint && {
       at: checkpoint.at, root: checkpoint.root, goal: checkpoint.goal, criteria: checkpoint.criteria,
       dirty: checkpoint.dirty, count: Object.keys(checkpoint.files).length, partial: checkpoint.partial,
       scope: get(db, 'checkpoint-scope'),
     },
     install: install && { path: install.path, backup: install.backup, version: install.version, events: install.events },
-    listener: install ? get(db, 'hook-seen-' + policy.hookId) : null,
+    listener: install ? get(db, 'hook-seen-' + hookId) : null,
     claudeInstall: claude && {path: claude.path, backup: claude.backup, events: claude.events},
-    claudeListener: claude ? get(db, 'hook-seen-' + policy.claudeHookId) : null,
+    claudeListener: claude ? get(db, 'hook-seen-' + claudeHookId) : null,
     latestHookUsage: get(db, 'hook-usage'),
     verification: get(db, 'verification'),
     acceptance: get(db, 'acceptance'),

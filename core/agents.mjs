@@ -17,8 +17,8 @@ export function normalizeHook(payload, agent = 'codex') {
     mapped.hook_event_name = 'PostToolUse';
     const error = payload.error;
     if (typeof error === 'string' && !payload.is_interrupt) {
-      const code = Number(/^Exit code (-?\d+)/.exec(error)?.[1]);
-      mapped.tool_response = {exit_code: code > 0 ? code : 1,
+      const code = Number(/^Exit code (-?\d+)(?:\r?\n|$)/.exec(error)?.[1]);
+      mapped.tool_response = {exit_code: code > 0 ? code : 1, inferredExit: !(code > 0),
         output: error.replace(/^Exit code -?\d+\r?\n/, '')};
     } else mapped.tool_response = undefined;
   } else if (mapped.hook_event_name === 'PostToolUse') {

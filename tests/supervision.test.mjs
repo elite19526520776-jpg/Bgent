@@ -8,6 +8,7 @@ import {processHook} from '../core/policy.mjs';
 import {openStore, savePolicy, snapshot, put, get} from '../core/store.mjs';
 import {makeCheckpoint} from '../core/workspace.mjs';
 import {grantTestException} from '../core/patch-guard.mjs';
+import {buildEfficiencyReport} from '../core/report.mjs';
 
 function setup(t, policy = {}) {
   const root = mkdtempSync(join(tmpdir(), 'bgent-supervision-'));
@@ -42,6 +43,7 @@ test('read denials require a same-revision matching receipt and replay consisten
   assert.ok(denied(send('PreToolUse', readArgs('blocked'))));
   assert.ok(denied(send('PreToolUse', readArgs('blocked'))));
   writeFileSync(join(root, 'main.js'), 'export const answer = 21;\n');
+  assert.deepEqual(send('PreToolUse', readArgs('blocked')), {});
   assert.deepEqual(send('PreToolUse', readArgs('after-edit')), {});
 });
 
@@ -110,7 +112,7 @@ test('advisory scope cannot skip test integrity and vacuous replacement is detec
 });
 
 test('task-scoped failure fingerprints detect unchanged retries across turn IDs', async (t) => {
-  const {send, db, root} = setup(t, {failures: 2});
+  const {send, db, root} = setup(t, {failures: 2, authorizeRetryGuard: true});
   await makeCheckpoint(db, {root, goal: 'Fix failing acceptance test', criteria: 'Run the existing test'});
   const op = {tool_name: 'Bash', tool_input: {command: 'npm test'}};
   for (const turn of ['one', 'two']) {
@@ -121,5 +123,129 @@ test('task-scoped failure fingerprints detect unchanged retries across turn IDs'
   assert.ok(snapshot(db).events.some((event) => event.code === 'repeat-error'));
   const previous = get(db, 'task-progress');
   assert.equal(previous.changed, 0);
+  assert.deepEqual(send('PreToolUse', {...op, turn_id: 'two', tool_use_id: 'retry'}), {});
+});
+
+const retryPolicy = {failures: 2, authorizeRetryGuard: true, authorizeRepeat: false};
+const failure = {exit_code: 1, output: 'private assertion failure'};
+function testAttempt(send, id, response = failure, extras = {}) {
+  const args = {...readArgs(id, 'npm test'), ...extras};
+  assert.deepEqual(send('PreToolUse', args), {});
+  send('PostToolUse', {...args, tool_response: response});
+}
+
+test('Strict declines the next unchanged test once, audits it privately and replays only while authorized', (t) => {
+  const {db, send, root} = setup(t, retryPolicy);
+  testAttempt(send, 'a');
+  testAttempt(send, 'b');
+  const retry = readArgs('c', 'npm test');
+  const decision = send('PreToolUse', retry);
+  assert.ok(denied(decision));
+  assert.deepEqual(send('PreToolUse', retry), decision);
+  const latest = snapshot(db).events[0];
+  assert.equal(latest.code, 'blocked-test-retry');
+  assert.equal(latest.details.matches, 2);
+  const report = buildEfficiencyReport(db);
+  assert.equal(report.interventions['blocked-test-retry'], 1);
+  assert.equal(report.signals['repeat-error'], 1);
+  assert.equal(report.measuredSavings.tokens, null);
+  assert.doesNotMatch(JSON.stringify([snapshot(db).events, report, decision]), /private assertion|npm test/);
+  assert.deepEqual(send('PreToolUse', readArgs('d', 'npm test')), {});
+  savePolicy(db, {authorizeRetryGuard: false});
+  assert.deepEqual(send('PreToolUse', retry), {});
+  savePolicy(db, {authorizeRetryGuard: true});
+  writeFileSync(join(root, 'main.js'), 'updated');
+  assert.deepEqual(send('PreToolUse', retry), {});
+});
+
+test('test retries stay advisory by default, outside Strict, while paused or with no intervention budget', (t) => {
+  const {db, send} = setup(t, {failures: 2});
+  for (const [i, policy] of [{}, {mode: 'observe', authorizeRetryGuard: true}, {mode: 'balanced'},
+    {mode: 'strict', maxInterventions: 0}, {maxInterventions: 1, paused: true}].entries()) {
+    savePolicy(db, policy);
+    for (const id of ['a', 'b', 'c']) testAttempt(send, id, failure, {turn_id: String(i)});
+  }
+  assert.equal(buildEfficiencyReport(db).interventions['blocked-test-retry'], undefined);
+});
+
+test('only complete, consecutive matching failures count for intervention', (t) => {
+  const {send} = setup(t, retryPolicy);
+  const tail = 'x'.repeat(3001);
+  const variants = [
+    [{...failure, exit_code: 0}], [{...failure, exit_code: 2}], [{...failure, output: 'another error'}],
+    [{output: failure.output}], [{...failure, truncated: true}], [{...failure, interrupted: true}],
+    [{...failure, output: ' '}], [failure, {tool_input: {command: 'npm test', timeout: 999}}],
+    [failure, {agent_id: 'other'}], [failure, {session_id: 'other'}], [failure, {tool_use_id: ''}],
+    [{...failure, output: 'B' + tail}, {}, {...failure, output: 'A' + tail}],
+  ];
+  for (const [index, [different, extras, base = failure]] of variants.entries()) {
+    const turn = {turn_id: 'variant-' + index};
+    testAttempt(send, 'a', base, turn);
+    testAttempt(send, 'b', different, {...turn, ...extras});
+    assert.deepEqual(send('PreToolUse', {...readArgs('c', 'npm test'), ...turn}), {});
+  }
+  for (const id of ['a', 'b']) {
+    send('PostToolUse', {...readArgs(id, 'npm test'), tool_response: failure});
+  }
+  assert.deepEqual(send('PreToolUse', readArgs('c', 'npm test')), {});
+});
+
+test('git changes, incomplete snapshots, other tools and expired evidence invalidate a retry', (t) => {
+  const {send, db, root} = setup(t, retryPolicy);
+  const path = join(root, 'main.js');
+  const changes = [
+    () => {
+      writeFileSync(path, 'new commit');
+      git(root, ['add', '.']);
+      git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'changed']);
+    },
+    () => writeFileSync(path, 'work in progress'),
+    () => writeFileSync(join(root, 'new.txt'), 'first version'),
+    () => writeFileSync(join(root, 'new.txt'), 'second version'),
+    () => send('PreToolUse', readArgs('other', 'npm install')),
+    () => send('PreCompact', {turn_id: undefined}),
+    () => db.exec('UPDATE events SET at=0'),
+    () => writeFileSync(join(root, 'large.bin'), Buffer.alloc(65537)),
+  ];
+  for (const [i, change] of changes.entries()) {
+    testAttempt(send, 'a-' + i);
+    testAttempt(send, 'b-' + i);
+    change();
+    assert.deepEqual(send('PreToolUse', readArgs('c-' + i, 'npm test')), {});
+  }
+});
+
+test('shell chains, redirects, arguments and local commands never qualify for test denials', (t) => {
+  const {send} = setup(t, retryPolicy);
+  for (const command of ['npm test && npm run build', 'pytest > results', 'node --test\nls', 'cargo test -q', 'git status']) {
+    for (const id of ['a', 'b', 'c']) testAttempt(send, id, failure, {turn_id: command, tool_input: {command}});
+  }
+});
+
+test('read and retry denials share a cooldown within a session but not across sessions', (t) => {
+  const {send} = setup(t, {...retryPolicy, authorizeRepeat: true, maxInterventions: 2});
+  pair(send, 'a'); pair(send, 'b');
+  assert.ok(denied(send('PreToolUse', readArgs('c'))));
+  testAttempt(send, 'd'); testAttempt(send, 'e');
+  assert.deepEqual(send('PreToolUse', readArgs('f', 'npm test')), {});
+  const other = {session_id: 'independent'};
+  testAttempt(send, 'd', failure, other); testAttempt(send, 'e', failure, other);
+  assert.ok(denied(send('PreToolUse', {...readArgs('f', 'npm test'), ...other})));
+});
+
+test('Claude retry protection requires a reported exit code and resets on a new prompt', (t) => {
+  const {db, root} = setup(t, retryPolicy);
+  const call = (hook_event_name, extras) => processHook(db, {cwd: root, hook_event_name, session_id: 's', ...extras}, '', 'claude-code');
+  for (const error of ['test failed', 'Exit code 1\ntest failed']) {
+    call('UserPromptSubmit', {prompt: 'test'});
+    for (const id of ['a', 'b']) {
+      const args = readArgs(id, 'pytest');
+      assert.deepEqual(call('PreToolUse', args), {});
+      call('PostToolUseFailure', {...args, error});
+    }
+    assert.equal(denied(call('PreToolUse', readArgs('c', 'pytest'))), error.startsWith('Exit code'));
+  }
+  call('UserPromptSubmit', {prompt: 'try again'});
+  assert.deepEqual(call('PreToolUse', readArgs('d', 'pytest')), {});
 });
 

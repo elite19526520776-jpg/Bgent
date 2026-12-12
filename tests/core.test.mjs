@@ -156,6 +156,31 @@ test('rate limits preserve official windows and token usage fields', () => {
   assert.equal(tokenCounts({input_tokens: 5, cached_input_tokens: 2}).cached, 2);
 });
 
+test('managed resume retries only an explicit unsupported excludeTurns option and starts one model turn', async (t) => {
+  const {db, repo} = fixture(t);
+  savePolicy(db, {root: repo});
+  await makeCheckpoint(db, {root: repo, goal: 'Resume', criteria: 'One turn'});
+  const root = readPolicy(db).root;
+  put(db, 'managed-threads', [{id: 'known', root}]);
+  const managed = new ManagedCodex(db);
+  const calls = [];
+  let reason = 'thread/resume timed out.';
+  managed.rpc = {async call(method, params) {
+    calls.push([method, params.excludeTurns]);
+    if (params.excludeTurns) throw Error(reason);
+    if (method === 'thread/resume') return {thread: {id: params.threadId, turns: ['private history']}};
+    return {turn: {id: 'first'}};
+  }};
+  const request = {text: 'Continue', resume: 'known'};
+  await assert.rejects(managed.run(request), /timed out/);
+  assert.deepEqual(calls, [['thread/resume', true]]);
+  calls.length = 0;
+  reason = 'thread/resume.excludeTurns requires experimentalApi capability';
+  assert.equal(await managed.run(request), 'known');
+  assert.deepEqual(calls, [['thread/resume', true], ['thread/resume', undefined], ['turn/start', undefined]]);
+  assert.doesNotMatch(JSON.stringify(get(db, 'managed-threads')), /private history/);
+});
+
 test('rules generation defaults to create-only behavior', (t) => {
   const {repo} = fixture(t);
   const filename = generateRules(repo, {language: 'zh', selections: ['scope', 'verify']});
@@ -174,6 +199,22 @@ test('a valid hook command writes protocol JSON and receives real stdin without 
   assert.deepEqual(JSON.parse(result.stdout), {});
   assert.ok(snapshot(db).events.some((row) => row.event === 'SessionStart'));
   assert.equal(readPolicy(db).hookId, 'installation');
+});
+
+test('a cloned settings form omits internal hook identities and preserves both listeners on save', (t) => {
+  const {db} = fixture(t);
+  savePolicy(db, {hookId: 'one', claudeHookId: 'two'});
+  for (const [key, id] of [['installation', 'one'], ['claude-installation', 'two']]) {
+    put(db, key, {events: []});
+    put(db, 'hook-seen-' + id, {at: 42});
+  }
+  const {root, paused, ...settings} = structuredClone(snapshot(db).policy);
+  assert.ok(!Object.hasOwn(settings, 'hookId') && !Object.hasOwn(settings, 'claudeHookId'));
+  savePolicy(db, {...settings, mode: 'strict', authorizeRepeat: true});
+  const updated = snapshot(db);
+  assert.equal(updated.policy.authorizeRepeat, true);
+  assert.equal(updated.listener.at, 42);
+  assert.equal(updated.claudeListener.at, 42);
 });
 
 test('repeated failures use workspace content and reset after relevant changes', (t) => {

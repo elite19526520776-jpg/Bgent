@@ -322,9 +322,20 @@ export class ManagedCodex {
       const params = {cwd: policy.root, ...(model ? {model} : {})};
       const rpc = this.rpc;
       if (!rpc) throw Error('App Server disconnected.');
-      const opened = previous
-        ? await rpc.call('thread/resume', {...params, threadId: previous.id, excludeTurns: true}, 25_000)
-        : await rpc.call('thread/start', params, 25_000);
+      let opened;
+      if (previous) {
+        const resumeParams = {...params, threadId: previous.id};
+        try {
+          opened = await rpc.call('thread/resume', {...resumeParams, excludeTurns: true}, 25_000);
+        } catch (error) {
+          // Older clients reject this option before resuming. Never retry a
+          // timeout, a disconnected server or the model turn itself.
+          if (rpc !== this.rpc || error.message !== 'thread/resume.excludeTurns requires experimentalApi capability') throw error;
+          opened = await rpc.call('thread/resume', resumeParams, 25_000);
+        }
+      } else {
+        opened = await rpc.call('thread/start', params, 25_000);
+      }
       if (!opened?.thread?.id || this.rpc !== rpc || !sameWorkspacePath(readPolicy(this.db).root, policy.root)) {
         throw Error('Session could not start for the selected workspace.');
       }

@@ -191,7 +191,7 @@ async function updateHooks(operation, scope, agent = 'codex') {
   }
 }
 
-const preferenceKeys = new Set(['mode', 'paused', 'authorizeRepeat', 'authorizeScope', 'authorizeInterrupt', 'authorizeTestIntegrity',
+const preferenceKeys = new Set(['mode', 'paused', 'authorizeRepeat', 'authorizeRetryGuard', 'authorizeScope', 'authorizeInterrupt', 'authorizeTestIntegrity',
   'repeat', 'failures', 'maxInterventions', 'cooldownSeconds', 'allowed', 'forbidden', 'maxFiles',
   'maxDeps', 'reserve', 'maxTokens', 'maxRequests', 'maxMinutes', 'dailyTokens', 'weeklyTokens', 'language']);
 
@@ -209,7 +209,7 @@ const commands = {
     if (Object.keys(clean).some((key) => JSON.stringify(before[key]) !== JSON.stringify(after[key]))) {
       logEvent(db, {event: 'policy', code: after.mode, details: {paused: after.paused,
         authorizeRepeat: after.authorizeRepeat, authorizeScope: after.authorizeScope, authorizeInterrupt: after.authorizeInterrupt,
-        authorizeTestIntegrity: after.authorizeTestIntegrity}});
+        authorizeTestIntegrity: after.authorizeTestIntegrity, authorizeRetryGuard: after.authorizeRetryGuard}});
     }
     return true;
   },
@@ -223,7 +223,7 @@ const commands = {
       managed.disconnect();
       transaction(db, () => {
         savePolicy(db, {root, allowed: [], forbidden: [], authorizeRepeat: false, authorizeScope: false, authorizeInterrupt: false,
-          authorizeTestIntegrity: false});
+          authorizeTestIntegrity: false, authorizeRetryGuard: false});
         for (const key of ['checkpoint', 'checkpoint-scope', 'check', 'verification', 'acceptance', 'hook-usage',
           'task-progress', 'recovery', 'recovery-summary', 'test-exception']) put(db, key, null);
         db.prepare('DELETE FROM kv WHERE key LIKE ?').run('hook-seen-%');
@@ -432,7 +432,7 @@ function start() {
           if (resource.pid === pid) resource = {pid: null, memory: null, at: Date.now(), error: t('Codex process is no longer available.', 'Codex 进程已不可用。')};
         }).finally(() => { resourceBusy = false; });
       }
-      const alert = db.prepare("SELECT MAX(id) AS id FROM events WHERE source='hook' AND code IN ('repeat-error','blocked-scope','blocked-repeat','blocked-test-integrity')").get().id;
+      const alert = db.prepare("SELECT MAX(id) AS id FROM events WHERE source='hook' AND code IN ('repeat-error','blocked-scope','blocked-repeat','blocked-test-retry','blocked-test-integrity')").get().id;
       if (alert > alertSeen) {
         alertSeen = alert;
         if (policy.mode !== 'observe') nativeAlert('guard');
