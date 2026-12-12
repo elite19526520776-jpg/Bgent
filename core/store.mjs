@@ -5,7 +5,7 @@ import { dirname } from 'node:path';
 import { physicalPath } from './git.mjs';
 
 const defaults = {
-  mode: 'observe', paused: false, authorizeRepeat: false, authorizeScope: false, authorizeTestIntegrity: false,
+  mode: 'observe', paused: false, authorizeRepeat: false, authorizeRetryGuard: false, authorizeScope: false, authorizeTestIntegrity: false,
   authorizeInterrupt: false, root: '', hookId: '', claudeHookId: '', repeat: 3, failures: 3, maxInterventions: 1,
   cooldownSeconds: 90, allowed: [], forbidden: [], maxFiles: 20, maxDeps: 2,
   reserve: 0, maxTokens: 0, maxRequests: 0, maxMinutes: 0, dailyTokens: 0, weeklyTokens: 0,

@@ -16,6 +16,7 @@ Claude Code users can install project-local hooks in **Connections** and review 
 ## What it does
 
 - **Repeat detection** links successful reads to a matching pre-call receipt, file revision, and output. Identical failures with unchanged inputs can be correlated across turns of one task. Progress and task size raise the threshold when additional caution is warranted.
+- **Failed test retries** can be declined in Strict with separate permission. With the default threshold, three consecutive matching failures can block the fourth identical test command in the same turn. A changed Git revision or missing exit code lets the test run. [Supported commands and limits](docs/usage.md#failed-test-retries)
 - **Scope and test integrity** inspect supported proposed edits. Strict has separate permissions for scope and confirmed test weakening. An operator can approve one exact test patch retry. The normal agent permissions still govern execution.
 - **Quality and progress** compare the working tree with a checkpoint, flag newly introduced issues, and tie check exit evidence to a particular workspace revision. The user records acceptance after review.
 - **Recovery** can export an opt-in checkpoint copy to a new folder. Bgent-managed Codex sessions can resume through App Server.
@@ -37,7 +38,7 @@ The package is built into `work/packages`. GitHub Actions builds Windows, macOS 
     npm run test:codex
     npm run benchmark
 
-The Codex integration tests use the installed client and a local protocol fixture. The paired local benchmark measures actual file operations and reports its sample and denominators. For live, metered comparisons, follow the explicit opt-in workflow in the benchmark guide.
+The Codex integration tests use the installed client and a local protocol fixture. The paired local benchmark measures actual file reads and test process launches, including a passing run after a fix. For live, metered comparisons, follow the explicit opt-in workflow in the benchmark guide.
 
 ## Documentation and license
 

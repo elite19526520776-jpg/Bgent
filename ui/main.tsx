@@ -41,7 +41,10 @@ function ActivityTable({state, t, locale, act, compact = false}: Pick<Props, 'st
         <td><strong>{row.code && row.code !== 'read-ok' ? codeLabel(row.code, t) : row.event}</strong>
           {row.code && row.code !== 'read-ok' && <small>{row.event}</small>}</td>
         <td>{row.source === 'hook' && row.details.agent === 'claude-code' ? 'Claude Code Hook' : sourceName(row.source)}</td><td className="mono">{when(row.at, locale)}</td>
-        {!compact && <td>{Object.keys(row.details).length > 0 && <details><summary>{t('Details', '详情')}</summary><pre>{JSON.stringify(row.details, null, 2)}</pre></details>}
+        {!compact && <td>{row.code === 'blocked-test-retry' && typeof row.details.matches === 'number' &&
+          <small>{t('Same failure ' + row.details.matches + ' times. Check the previous error before rerunning.',
+            '同一测试连续失败 ' + row.details.matches + ' 次，代码未变。请先排查上次的报错。')}</small>}
+          {Object.keys(row.details).length > 0 && <details><summary>{t('Details', '详情')}</summary><pre>{JSON.stringify(row.details, null, 2)}</pre></details>}
           {act && row.code === 'blocked-test-integrity' && Date.now() - row.at < 600000 &&
             <button className="secondary" onClick={() => void act('testException', row.id, t('One exact retry approved.', '已批准一次精确重试。'))}>
               {t('Approve exact retry', '批准精确重试')}</button>}</td>}
@@ -298,11 +301,15 @@ function Protection({state, act, t, busy}: Props) {
       </label>)}</div>
       <div className="authorization">{([
         ['authorizeRepeat', t('Authorize denial of confirmed redundant file reads', '授权拦截已确认的重复文件读取')],
+        ['authorizeRetryGuard', t('In Strict, block retries of repeatedly failing tests on unchanged files', '严格模式下，拦截代码未变时连续报同一错误的测试重试')],
         ['authorizeScope', t('Authorize denial of out-of-scope apply_patch edits in Strict', '授权严格模式下拦截越界 apply_patch 改动')],
         ['authorizeTestIntegrity', t('Authorize denial of confirmed test weakening in Strict', '授权严格模式下拦截已确认的测试弱化')],
         ['authorizeInterrupt', t('Authorize interruption of managed turns at configured limits in Strict', '授权严格模式下中断达到预算的受管理任务')],
       ] as const).map(([key, label]) => <label className="check-label" key={key}><input type="checkbox" checked={draft[key]}
         onChange={(event) => setDraft({...draft, [key]: event.target.checked})}/>{label}</label>)}</div>
+      {draft.authorizeRetryGuard && <p className="fine">{t(
+        'Strict can decline the next standalone test command after ' + draft.failures + ' identical failures in one turn. Test and read denials share the turn limit and cooldown.',
+        '严格模式下，单独执行的测试命令在同一轮连续失败 ' + draft.failures + ' 次且报错一致时，可拦截下一次重试。与重复读取共用每轮干预次数和冷却时间。')}</p>}
     </Panel>
     <Panel title={t('Workspace scope', '工作区范围')}>
       <p>{t('Use one repository-relative directory or file per line. Empty allowed paths permit the workspace, subject to forbidden paths.', '每行一个仓库相对目录或文件。允许列表为空时，工作区内除禁止路径外均可修改。')}</p>

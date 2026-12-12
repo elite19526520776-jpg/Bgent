@@ -2,7 +2,7 @@ export type Language = 'system' | 'en' | 'zh';
 export type Mode = 'observe' | 'balanced' | 'strict';
 export type Policy = {
   root: string; mode: Mode; paused: boolean; language: Language;
-  authorizeRepeat: boolean; authorizeScope: boolean; authorizeInterrupt: boolean; authorizeTestIntegrity: boolean;
+  authorizeRepeat: boolean; authorizeRetryGuard: boolean; authorizeScope: boolean; authorizeInterrupt: boolean; authorizeTestIntegrity: boolean;
   allowed: string[]; forbidden: string[];
   repeat: number; failures: number; maxInterventions: number; cooldownSeconds: number;
   maxFiles: number; maxDeps: number; reserve: number; maxTokens: number;

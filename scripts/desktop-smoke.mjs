@@ -109,12 +109,21 @@ try {
   const first = await invoke('status');
   assert.equal(first.listener?.event, 'SessionStart');
   assert.equal(first.policy.root, repoRoot(repo));
+  assert.equal(first.policy.authorizeRetryGuard, false);
 
   const protectedTest = join(repo, 'strict.test.ts');
   writeFileSync(protectedTest, 'test("keep", () => expect(1).toBe(1));\n');
   await invoke('checkpoint', {goal: 'Preserve existing implementation', criteria: 'Added test is enabled', includeRecovery: true});
   assert.equal((await invoke('status')).recovery.files, 2);
-  await invoke('policy', {mode: 'strict', authorizeTestIntegrity: true});
+  await invoke('policy', {mode: 'strict', authorizeTestIntegrity: true, authorizeRetryGuard: true, failures: 2});
+  const test = {...fixture, hook_event_name: 'PreToolUse', turn_id: 'desktop-turn', tool_name: 'Bash',
+    tool_input: {command: 'npm test'}};
+  for (const tool_use_id of ['first', 'second']) {
+    assert.deepEqual(invokeHook({...test, tool_use_id}), {});
+    invokeHook({...test, tool_use_id, hook_event_name: 'PostToolUse', tool_response: {exit_code: 1, output: 'fixture failure'}});
+  }
+  assert.equal(invokeHook({...test, tool_use_id: 'third'}).hookSpecificOutput?.permissionDecision, 'deny');
+  assert.equal((await invoke('status')).events[0].code, 'blocked-test-retry');
   const blocked = invokeHook({...fixture, hook_event_name: 'PreToolUse', turn_id: 'desktop-turn', tool_use_id: 'test-patch',
     tool_name: 'apply_patch', tool_input: {command: '*** Begin Patch\n*** Delete File: strict.test.ts\n*** End Patch'}});
   assert.equal(blocked.hookSpecificOutput?.permissionDecision, 'deny');
@@ -139,7 +148,7 @@ try {
     assert.ok(snapshot(verification).check.findings.some((item) => item.code === 'test-disabled'));
   } finally { verification.close(); }
   console.log(JSON.stringify({packaged: !entryArgs.length, hookRunner: 'passed', checkpoint: 'passed', scan: 'passed',
-    navigation: 'passed', pause: 'passed', locale: 'zh-CN', integrity: 'passed', recoveryCapture: 'passed',
+    navigation: 'passed', pause: 'passed', locale: 'zh-CN', integrity: 'passed', retryGuard: 'passed', recoveryCapture: 'passed',
     screenshot: existsSync(resolve('work/bgent-desktop-smoke.png'))}));
 } finally {
   ws?.close();

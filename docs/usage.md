@@ -19,11 +19,19 @@ Codex's official protocol controls supported tools and Bgent-owned turns. Cloud 
 
 - **Observe** records receipts and advisory findings.
 - **Balanced** allows verified repeated full-file read denials when the operator enables the permission. The per-turn limit and cooldown bound the number of interventions.
-- **Strict** adds optional scope, test-integrity, and managed interruption permissions.
+- **Strict** adds optional failed test retry, scope, test-integrity, and managed interruption permissions.
 
 A decision requires all its evidence. A verified read matches the same file contents, tool input, and pre/post receipts. File changes invalidate the match. A large or progressing task may require another repeat. Command repetition and identical failures with incomplete evidence produce advisory signals. Use **Pause** to suspend supervision, or **Interrupt turn** to pause work on a managed turn. Resume that session explicitly from its entry in Managed Codex.
 
 For protected test changes, a Codex patch can be denied when the supported syntax establishes a deletion, new focus or skip affecting existing tests, or an obvious literal assertion replacement. Uncertain hunks stay reviewable in the incremental scanner. For an intended change, open its denial in **Activity** and approve one exact retry. The retry is bound to the workspace, checkpoint, session, turn, patch and the file contents that underlie the decision. It expires after five minutes.
+
+### Failed test retries
+
+In **Protection**, select **Strict**, enable **In Strict, block retries of repeatedly failing tests on unchanged files** and save. The switch defaults to off and resets when you select another workspace. The **Identical failure threshold** defaults to three. After three matching failures, Bgent can decline the next attempt. A denial ends that sequence. Test retries and redundant reads share the same per-turn limit and cooldown.
+
+The guard covers standalone `npm test`, `pnpm test`, `yarn test`, `node --test`, `pytest`, `python -m pytest`, `python3 -m pytest` and `cargo test` commands. Extra command arguments, pipelines, redirects and multi-command scripts stay advisory. Each attempt needs a matching pre/post pair with a distinct tool ID, the same tool input, a reported failure exit code and identical non-empty output. Bgent compares a digest of the reported output without saving the output itself. Missing exit codes, cancellations, marked truncation and incomplete Git evidence leave the command available.
+
+Only consecutive attempts within 20 minutes in the same session, agent, turn, working directory and checkpoint qualify. Bgent checks the Git commit, status, tracked changes and bounded untracked files before and after each attempt. Another tool call or a changed revision breaks the sequence. Cross-turn failure alerts remain advisory. Git cannot track ignored dependencies, external services or flaky tests. For a deliberate retry, review the previous error and start a new turn or turn off this permission. **Activity** and the efficiency report record a denial as `blocked-test-retry`.
 
 ## Keep usable evidence
 

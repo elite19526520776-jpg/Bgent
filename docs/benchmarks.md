@@ -18,6 +18,19 @@ The Windows run for v0.2.0 measured the following.
 
 The measured reduction in redundant local reads is **10%** in this schedule. The 60% research goal remains above this result. P95 covers the handler core in one process. Full hook launch includes shell and runtime startup. These timings are one run on one Windows workstation. Each lane completed its local verification objectives and used zero model requests.
 
+### Failed test retries
+
+The same benchmark runs a second pair in temporary Git repositories. Each lane schedules four `npm test` attempts against a failing assertion, changes the implementation, then schedules a fifth test. Every allowed attempt launches the real command. The harness checks the exit status and assertion failure, requires the post-fix test to pass and reconciles the one expected denial with the audit log.
+
+| Local replay on Linux | Observe | Strict with retry protection |
+| --- | ---: | ---: |
+| Test attempts scheduled | 5 | 5 |
+| Test commands executed | 5 | 4 |
+| Declined before the fix | 0 | 1 |
+| Passing checks after the fix | 1 | 1 |
+
+The fixture uses the default threshold of three. Bgent declined only the fourth attempt. This deterministic workload measures local test executions. It makes zero model requests and provides no estimate of token or subscription savings.
+
 ## Live paired Codex trials
 
 This opt-in experiment uses real Codex model turns and can consume subscription quota. The local replay and normal Bgent supervision use no additional model endpoint.

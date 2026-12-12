@@ -3,6 +3,11 @@ import { createHash } from 'node:crypto';
 import { absoluteFile, git, regularFile } from './git.mjs';
 import { digest } from './store.mjs';
 
+// The advisory matcher below also sees flags, shell chains and redirections.
+// A denial is only safe to consider for a standalone test invocation.
+const standaloneTests = new Set(['npm test', 'pnpm test', 'yarn test', 'pytest',
+  'python -m pytest', 'python3 -m pytest', 'cargo test', 'node --test']);
+
 export function comparePaths(path, {allowed, forbidden}) {
   if (path === '[outside workspace]') return false;
   const normalize = (entry) => {
@@ -41,7 +46,9 @@ export function operation(value, root, cwd, agent = 'codex') {
   const fingerprint = digest(command);
   if (file) return {kind: 'read', target: file.target, fingerprint};
   if (/^(?:npm test\b|pnpm test\b|yarn test\b|pytest\b|python(?:3)? -m pytest\b|cargo test\b|node --test\b)/.test(command)) {
-    return {kind: 'test', fingerprint};
+    const standalone = standaloneTests.has(command) &&
+      Object.keys(value.tool_input).every((key) => ['command', 'timeout', 'description'].includes(key));
+    return {kind: 'test', standalone};
   }
   if (/^(?:rg|git (?:diff|status|log)|ls|Get-ChildItem|npm (?:install|ci)|pnpm install|cargo check)(?: |$)/i.test(command)) {
     return {kind: 'local', fingerprint};
@@ -67,14 +74,32 @@ export function errorFingerprint(text) {
   return stable ? digest(stable) : '';
 }
 
+// Never promote a normalized error suffix or an inferred exit code to a denial.
+export function failedTestDigest(value, result) {
+  const response = value.tool_response;
+  if (!result || result.code < 1 || result.code >= 124 || !result.output.trim() ||
+    value.is_interrupt || value.status === 'cancelled' || response?.inferredExit || response?.interrupted ||
+    response?.timed_out || response?.timedOut || response?.truncated || response?.signal ||
+    /\uFFFD|\b(?:truncated|timed out|cancelled|canceled)\b/i.test(result.output)) return null;
+  return digest(JSON.stringify([result.code, result.output]));
+}
+
 export function workspaceFingerprint(root) {
-  const status = git(root, ['status', '--porcelain=v1', '-z', '--untracked-files=all'], {timeout: 350, maxBuffer: 128 * 1024});
-  const changed = git(root, ['diff', '--no-ext-diff', '--no-textconv', '--binary', 'HEAD', '--'], {timeout: 350, maxBuffer: 512 * 1024});
+  // Include HEAD even for a clean tree. Pin the diff to that same revision.
+  const status = git(root, ['status', '--porcelain=v2', '-z', '--branch', '--no-ahead-behind',
+    '--no-renames', '--ignore-submodules=none', '--untracked-files=all'], {timeout: 350, maxBuffer: 128 * 1024});
+  const entries = status.split('\0');
+  const head = /^# branch\.oid ([a-f0-9]{40,64})\0/.exec(status)?.[1];
+  if (!head || status.includes('\uFFFD') || entries.some((entry) => /^(?:u |1 .. S)/.test(entry))) {
+    throw Error('Workspace evidence is incomplete.');
+  }
+  const changed = git(root, ['diff', '--no-ext-diff', '--no-textconv', '--binary', head, '--'], {timeout: 350, maxBuffer: 512 * 1024});
+  if (changed.includes('\uFFFD')) throw Error('Workspace diff could not be decoded.');
   const hash = createHash('sha256').update(status).update(changed);
-  const untracked = status.split('\0').filter((line) => line.startsWith('?? '));
+  const untracked = entries.filter((line) => line.startsWith('? '));
   if (untracked.length > 60) throw Error('Workspace evidence is incomplete.');
   for (const line of untracked) {
-    const file = regularFile(root, root, line.slice(3), 64 * 1024);
+    const file = regularFile(root, root, line.slice(2), 64 * 1024);
     if (!file) throw Error('Untracked file evidence is incomplete.');
     hash.update(line).update(readFileSync(file.target));
   }
