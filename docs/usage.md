@@ -1,8 +1,30 @@
 # User guide
 
+## Monitor Codex without a workspace
+
+Click **Overview → Start monitoring Codex**. Review the proposed change to your Codex user hooks, then trust Bgent in Codex Desktop **Settings → Hooks** or CLI `/hooks`. Start a new task in any local project. If Bgent cannot locate Codex, open **Connections** to select a compatible Codex executable.
+
+If Overview shows **Monitoring one project** after upgrading, choose **Switch to task monitoring only** to reuse an existing user connection without changing its hook definitions. A project-local connection must be removed under **Connections** before installing **All local Codex tasks**. Switching stops file checks, clears blocking permissions and stores the checkpoint and any recovery copy locally. **Workspace → Resume folder checks** restores the saved checkpoint. Review permissions again before enabling blocking. Choosing a different folder replaces the saved checkpoint after confirmation.
+
+**Recent Codex tasks** summarizes up to twelve recent turns, identified by short local hashes. The latest event is the last signal received, not proof that a task is still running or that the work passed review. Session events without a turn ID appear only in activity. Managed sessions have their own view. Events from before setup are not imported.
+
+Tool counts use pre-tool events. Failures require reported evidence. Outside a selected workspace, matching tool inputs in the same session, turn, working directory and agent are flagged from the configured repeat threshold onward. These are advisory signals. The monitor stores event metadata and hashes locally, without saving raw prompts, commands or output. Reported token totals sum model request receipts, including retries. Missing counts stay unknown. These totals do not measure remaining subscription quota.
+
+User hooks remain installed when Bgent closes. Use **Pause** to suspend collection or **Connections → Remove hooks** to disconnect. Removal clears the recent task summary and leaves the local audit history in place. A separately selected workspace enables file analysis and any explicitly authorized protections within that folder only.
+
+## Optional file checks
+
+Choose **Workspace → Choose folder**. Select the folder you edit, even if it is empty. **Create empty folder in Documents** creates a unique Bgent folder and **Open folder** shows it in your file manager. Bgent records a local starting point and turns on automatic checks. It leaves project files untouched and never initializes a repository. The starting point does not include a recovery copy.
+
+Save a change and wait about 20–25 seconds while Bgent is running, or click **Check now**. Open **Details and settings** for the full report. **Pause** suspends background checks. Reopening Bgent keeps the current starting point. Switching projects replaces the previous checkpoint, including any stored recovery copy, after confirmation. Export that copy first if needed.
+
+When the chosen folder is a Git root and Git is available, Bgent uses tracked and non-ignored files and records pre-existing edits. Selecting a subfolder keeps checks inside that subfolder. Ordinary folder checks skip dot-prefixed entries, symbolic links, common key files, and directories named `node_modules`, `vendor`, `dist`, `build`, `target`, `out`, `coverage`, `__pycache__` or `venv`. They do not interpret Git ignore rules, identify earlier uncommitted edits or block failed retries using Git evidence. Choose a smaller folder if it exceeds 3,000 eligible files or 20,000 directory entries. Files above 512 KiB or beyond the 64 MiB total budget receive metadata checks only. Create a new checkpoint if the tracking method changes.
+
+File checks show changes made by any program. Connect an agent separately for tool events and reported usage. The project connection needs your permission to write the local hooks configuration. Review it in Codex before starting a session.
+
 ## Connections and compatibility
 
-Pick one trusted Git workspace. Bgent receives documented command-hook events for that repository. **Installed**, **discovered**, and **receipt verified** represent different evidence. Freshness comes from the last received event.
+**Installed**, **discovered**, and **receipt verified** represent different evidence. Freshness comes from the last received event.
 
 | Source | Available features |
 | --- | --- |
@@ -13,7 +35,7 @@ Pick one trusted Git workspace. Bgent receives documented command-hook events fo
 
 Install and remove hooks from **Connections**. The confirmation shows the affected path. Existing configuration gets a byte-preserving backup. Bgent merges its Codex entries into a project's `.codex/hooks.json` or the Codex user hook file. The Claude adapter uses `.claude/settings.local.json`. Each client keeps its own hook review and ordinary permissions. Windows Claude hooks use the documented PowerShell shell form. [Codex Hooks](https://learn.chatgpt.com/docs/hooks) · [Claude Code Hooks](https://code.claude.com/docs/en/hooks)
 
-Codex's official protocol controls supported tools and Bgent-owned turns. Cloud sessions, specialized tool paths, shell pipelines and shell-driven edits may have different event coverage. Codex unified execution may deliver only tool output. Exact matched bytes can establish read delivery, while an absent exit code remains unknown. Bgent can report later changes through the Git scanner. Claude Code test-integrity review is available through the common Git scanner, while pre-tool test protection targets supported Codex patches. For persistent Linux hooks, use the installed Deb build with a stable command path. [Codex App Server](https://learn.chatgpt.com/docs/app-server)
+Codex's official protocol controls supported tools and Bgent-owned turns. Cloud sessions, specialized tool paths, shell pipelines and shell-driven edits may have different event coverage. Codex unified execution may deliver only tool output. Exact matched bytes can establish read delivery, while an absent exit code remains unknown. Bgent can report later changes through the workspace scanner. Claude Code test-integrity review is available through the common workspace scanner, while pre-tool test protection targets supported Codex patches. For persistent Linux hooks, use the installed Deb build with a stable command path. [Codex App Server](https://learn.chatgpt.com/docs/app-server)
 
 ## Choose an intervention level
 
@@ -40,7 +62,7 @@ Only consecutive attempts within 20 minutes in the same session, agent, turn, wo
 3. Run an existing project check using an absolute executable path and a JSON argument array. Confirm the command. Bgent records its actual exit code and the before/after worktree state. On Windows, npm checks can use `node.exe` with the absolute `npm-cli.js` path as the first argument.
 4. Review the evidence and record acceptance. A fresh matching passing check may mark the task **Evidence ready for review**. Record acceptance after deciding whether the change meets the goal.
 
-Enable **Keep a local recovery copy** before taking a checkpoint if you need the captured bytes. Bgent caps the data at 8 MiB, omits links and common credential files, and counts exclusions. **Export recovery copy** creates a fresh subdirectory with captured files and a SHA-256 manifest. The original workspace and any changes made since capture stay in place. A new checkpoint replaces the preceding local recovery copy.
+Enable **Keep a local recovery copy** before taking a checkpoint if you need the captured bytes. Bgent caps the data at 8 MiB, omits links and common credential files, and counts omitted entries from the scan. Files skipped by the folder filters are outside this count. **Export recovery copy** creates a fresh subdirectory with captured files and a SHA-256 manifest. The original workspace and any changes made since capture stay in place. A new checkpoint replaces the preceding local recovery copy.
 
 ## Budget and reporting
 

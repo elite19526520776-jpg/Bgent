@@ -106,6 +106,48 @@ export function savePolicy(db, patch) {
   return next;
 }
 
+// Run in the same transaction as the connection change. Keep checkpoint bytes
+// in SQLite without loading recovery data into the renderer or rewriting files.
+const retainedKeys = ['checkpoint', 'checkpoint-scope', 'recovery', 'recovery-summary', 'task-progress'];
+
+export function useTaskMonitor(db) {
+  const installation = get(db, 'installation');
+  const policy = readPolicy(db);
+  if (!installation || !policy.hookId) throw Error('Connect Codex first.');
+  if (policy.root) {
+    clearSavedFolder(db);
+    put(db, 'saved-folder', {root: policy.root, allowed: policy.allowed, forbidden: policy.forbidden, watch: get(db, 'watch', false)});
+    const move = db.prepare('UPDATE OR REPLACE kv SET key=? WHERE key=?');
+    for (const key of retainedKeys) move.run('saved-' + key, key);
+    for (const key of ['check', 'verification', 'acceptance', 'test-exception']) put(db, key, null);
+    savePolicy(db, {root: '', allowed: [], forbidden: [], authorizeRepeat: false, authorizeScope: false,
+      authorizeInterrupt: false, authorizeTestIntegrity: false, authorizeRetryGuard: false});
+  }
+  put(db, 'watch', false);
+  put(db, 'installation', {...installation, tasks: true});
+  logEvent(db, {event: 'hooks', code: 'task-monitor'});
+}
+
+export function clearSavedFolder(db) {
+  const remove = db.prepare('DELETE FROM kv WHERE key=?');
+  for (const key of ['folder', ...retainedKeys]) remove.run('saved-' + key);
+}
+
+export function restoreFolder(db) {
+  return transaction(db, () => {
+    const saved = get(db, 'saved-folder');
+    if (!saved || readPolicy(db).root || physicalPath(saved.root) !== saved.root) throw Error('Saved folder is unavailable.');
+    savePolicy(db, {root: saved.root, allowed: saved.allowed, forbidden: saved.forbidden,
+      authorizeRepeat: false, authorizeScope: false, authorizeInterrupt: false, authorizeTestIntegrity: false, authorizeRetryGuard: false});
+    const move = db.prepare('UPDATE OR REPLACE kv SET key=? WHERE key=?');
+    for (const key of retainedKeys) move.run(key, 'saved-' + key);
+    put(db, 'watch', saved.watch);
+    clearSavedFolder(db);
+    logEvent(db, {event: 'workspace', code: 'selected'});
+    return true;
+  });
+}
+
 export function logEvent(db, {source = 'local', event, session = '', turn = '', code = '', fingerprint = '', state = '', ident = '', details = {}}) {
   db.prepare('INSERT INTO events(at,source,event,session,turn,code,fingerprint,state,ident,details) VALUES(?,?,?,?,?,?,?,?,?,?)')
     .run(Date.now(), source, event, session, turn, code, fingerprint, state, ident, JSON.stringify(details));
@@ -125,13 +167,14 @@ export function snapshot(db) {
   const history = db.prepare('SELECT turn,at,tokens,details FROM managed_usage ORDER BY at DESC LIMIT 30').all()
     .map((row) => ({...row, details: JSON.parse(row.details)}));
   return {
-    policy, events, totals, check, history,
+    policy, events, totals, check, history, savedFolder: get(db, 'saved-folder')?.root ?? '',
     checkpoint: checkpoint && {
-      at: checkpoint.at, root: checkpoint.root, goal: checkpoint.goal, criteria: checkpoint.criteria,
+      at: checkpoint.at, root: checkpoint.root, kind: checkpoint.kind ?? 'git', goal: checkpoint.goal, criteria: checkpoint.criteria,
       dirty: checkpoint.dirty, count: Object.keys(checkpoint.files).length, partial: checkpoint.partial,
       scope: get(db, 'checkpoint-scope'),
     },
-    install: install && { path: install.path, backup: install.backup, version: install.version, events: install.events },
+    install: install && {path: install.path, backup: install.backup, version: install.version, events: install.events, tasks: !!install.tasks},
+    tasks: install?.tasks ? get(db, 'codex-tasks', []) : [],
     listener: install ? get(db, 'hook-seen-' + hookId) : null,
     claudeInstall: claude && {path: claude.path, backup: claude.backup, events: claude.events},
     claudeListener: claude ? get(db, 'hook-seen-' + claudeHookId) : null,

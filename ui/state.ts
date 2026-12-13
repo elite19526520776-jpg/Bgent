@@ -20,11 +20,13 @@ export type Finding = {code: string; path?: string; line?: number; value?: numbe
 export type State = {
   policy: Policy; version: string; platform: string; locale: string; busy: boolean; healthy: boolean;
   cli: {path: string | null; version: string}; listener: {at: number; event: string} | null;
-  install: {path: string; backup: string | null; version: string; events: string[]} | null;
+  install: {path: string; backup: string | null; version: string; events: string[]; tasks: boolean} | null;
+  tasks: {id: string; at: number; event: string; tool?: string; status?: string; tools: number;
+    repeats: number; failures: number; requests: number; tokens: number | null; missingUsage: number}[];
   claudeInstall: {path: string; backup: string | null; events: string[]} | null;
   claudeHealthy: boolean; claudeListener: {at: number; event: string} | null;
-  watch: boolean;
-  checkpoint: {at: number; root: string; goal: string; criteria: string; dirty: string[]; count: number; partial: boolean;
+  watch: boolean; scanError: string; otherProject: boolean; userHooks: boolean; savedFolder: string;
+  checkpoint: {at: number; root: string; kind: 'folder' | 'git'; goal: string; criteria: string; dirty: string[]; count: number; partial: boolean;
     scope: {allowed: string[]; forbidden: string[]; maxFiles: number; maxDeps: number} | null} | null;
   check: {at: number; changed: string[]; addedDependencies: string[]; findings: Finding[]; count: number; partial: boolean; skipped: string[]; revision: string} | null;
   verification: {at: number; elapsed: number; code: number | null; signal: string | null; timedOut: boolean;

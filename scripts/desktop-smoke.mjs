@@ -91,7 +91,7 @@ try {
   };
   let body = '';
   for (let attempt = 0; attempt < 40 && !body.includes('Hooks not installed') && !body.includes('Awaiting first event'); attempt++) {
-    body = await evaluate('document.body.innerText');
+    body = await evaluate('document.body?.innerText ?? ""');
     if (!body.includes('Awaiting first event')) await sleep(250);
   }
   assert.match(body, /Supervision overview/);

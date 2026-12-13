@@ -1,10 +1,10 @@
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, opendirSync, readFileSync, readlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import posix from 'node:path/posix';
-import { absoluteFile, git, physicalPath, repoRoot } from './git.mjs';
+import { absoluteFile, git, gitBinary, physicalPath, repoRoot } from './git.mjs';
 import { analyzeFile, isTest, supported } from './quality.mjs';
 import { comparePaths } from './tool-evidence.mjs';
-import { digest, get, logEvent, mergedPolicy, put, readPolicy, savePolicy, transaction } from './store.mjs';
+import { clearSavedFolder, digest, get, logEvent, mergedPolicy, put, readPolicy, savePolicy, transaction } from './store.mjs';
 import { countReviewFindings } from './report.mjs';
 
 const maxFile = 512 * 1024;
@@ -38,7 +38,38 @@ export function dependencies(path, text) {
   return [];
 }
 
-function capture(root, includeRecovery = false) {
+const excludedDirs = /^(?:node_modules|vendor|dist|build|target|out|coverage|__pycache__|venv)$/i;
+
+function folderFiles(root) {
+  const list = [];
+  const pending = [''];
+  let entries = 0;
+  while (pending.length) {
+    const relative = pending.pop();
+    const directory = join(root, relative || '.');
+    if (physicalPath(directory) !== directory) throw Error('Folder changed during scan. Try again.');
+    const handle = opendirSync(directory);
+    try {
+      let entry;
+      while ((entry = handle.readSync())) {
+        if (++entries > 20000) throw Error('Folder too large. Choose a smaller project folder.');
+        if (entry.name.startsWith('.') || entry.isSymbolicLink()) continue;
+        const path = relative ? relative + '/' + entry.name : entry.name;
+        if (entry.isDirectory()) {
+          if (!excludedDirs.test(entry.name)) pending.push(path);
+        } else if (entry.isFile() && !omitRecovery.test(path)) {
+          if (list.length === limit) throw Error('Folder too large. Choose a smaller project folder.');
+          list.push(path);
+        }
+      }
+    } finally { handle.closeSync(); }
+  }
+  return {list: list.sort(), dirty: [], head: null, kind: 'folder'};
+}
+
+function workspaceFiles(root) {
+  if (!gitBinary || !existsSync(join(root, '.git'))) return folderFiles(root);
+  if (repoRoot(root) !== root) throw Error('Choose the project root folder.');
   const list = sortUnique(git(root, ['ls-files', '-z', '--cached', '--others', '--exclude-standard']).split('\0').filter(Boolean));
   const dirty = git(root, ['status', '--porcelain=v1', '-z', '--untracked-files=all']).split('\0').filter(Boolean)
     .flatMap((entry, index, rows) => {
@@ -46,6 +77,11 @@ function capture(root, includeRecovery = false) {
       return entry.length >= 4 && entry[2] === ' ' ? [entry.slice(3)] : [];
     });
   const head = (() => { try { return git(root, ['rev-parse', 'HEAD']).trim(); } catch { return null; } })();
+  return {list, dirty, head, kind: 'git'};
+}
+
+function capture(root, includeRecovery = false) {
+  const {list, dirty, head, kind} = workspaceFiles(root);
   const files = Object.create(null);
   const formatting = Object.create(null);
   const sources = new Map();
@@ -86,7 +122,7 @@ function capture(root, includeRecovery = false) {
     }
   }
   if (recovery && list.length > limit) recovery.omitted += list.length - limit;
-  return {files, sources, dirty: sortUnique(dirty), head, partial, formatting, recovery};
+  return {files, sources, dirty: sortUnique(dirty), head, kind, partial, formatting, recovery};
 }
 
 function candidateImports(path, spec, paths) {
@@ -132,8 +168,7 @@ function cycles(graph) {
   return [...found.values()];
 }
 
-async function inspect(root, includeRecovery) {
-  const {files, dirty, sources, head, partial, formatting, recovery} = capture(root, includeRecovery);
+async function inspect({files, dirty, sources, head, kind, partial, formatting, recovery}) {
   const findings = [];
   const deps = [];
   const functions = new Map();
@@ -176,37 +211,51 @@ async function inspect(root, includeRecovery) {
   for (const group of cycles(imports)) {
     findings.push({code: 'dependency-cycle', path: group[0], line: 1, evidence: digest(group.join('\0')), related: group});
   }
-  return {at: Date.now(), files, head, dirty, dependencies: sortUnique(deps), tests, assertions, findings, formatting, recovery,
+  return {at: Date.now(), files, head, kind, dirty, dependencies: sortUnique(deps), tests, assertions, findings, formatting, recovery,
     partial: partial || caution.size > 0, skipped: [...caution].slice(0, 50)};
 }
 
-export async function makeCheckpoint(db, options) {
+export async function makeCheckpoint(db, options, {select = false} = {}) {
   if (typeof options.goal !== 'string' || typeof options.criteria !== 'string' ||
     !options.goal.trim() || !options.criteria.trim() || options.goal.length > 4000 || options.criteria.length > 4000) {
     throw Error('Enter a task goal and acceptance criteria (up to 4,000 characters each).');
   }
-  const root = repoRoot(options.root);
-  if (physicalPath(readPolicy(db).root) !== root) throw Error('Choose this workspace before capturing its checkpoint.');
+  const root = physicalPath(options.root);
+  const previous = readPolicy(db).root;
+  if (!root || (!select && physicalPath(previous) !== root)) throw Error('Choose this workspace before capturing its checkpoint.');
+  if (select && physicalPath(previous) === root && get(db, 'checkpoint')) return false;
   const {allowed, forbidden, maxFiles, maxDeps} = options.scope ?? {};
   const overrides = {allowed: allowed ?? [], forbidden: forbidden ?? [], maxFiles: maxFiles ?? 0, maxDeps: maxDeps ?? 1000};
   const scope = mergedPolicy({}, overrides);
-  const {recovery, ...baseline} = await inspect(root, options.includeRecovery === true);
+  const {recovery, ...baseline} = await inspect(capture(root, options.includeRecovery === true));
   transaction(db, () => {
     const selected = readPolicy(db).root;
-    if (physicalPath(selected) !== root) throw Error('Workspace changed while taking the checkpoint.');
-    if (selected !== root) {
+    if (selected !== previous || physicalPath(root) !== root) throw Error('Workspace changed while taking the checkpoint.');
+    if (select && physicalPath(selected) !== root) {
+      clearSavedFolder(db);
+      savePolicy(db, {root, allowed: [], forbidden: [], authorizeRepeat: false, authorizeScope: false, authorizeInterrupt: false,
+        authorizeTestIntegrity: false, authorizeRetryGuard: false});
+      if (get(db, 'installation')?.tasks) {
+        db.prepare('DELETE FROM kv WHERE key=?').run('hook-seen-' + readPolicy(db).claudeHookId);
+      } else {
+        put(db, 'hook-usage', null);
+        db.prepare('DELETE FROM kv WHERE key LIKE ?').run('hook-seen-%');
+      }
+      logEvent(db, {event: 'workspace', code: 'selected'});
+    } else if (selected !== root) {
       savePolicy(db, {root});
       const sessions = get(db, 'managed-threads', []);
       if (sessions.some((session) => session.root === selected)) {
         put(db, 'managed-threads', sessions.map((session) => session.root === selected ? {...session, root} : session));
       }
     }
+    if (select) put(db, 'watch', true);
     put(db, 'checkpoint', {root, goal: options.goal.trim(), criteria: options.criteria.trim(), ...baseline});
     put(db, 'checkpoint-scope', scope);
     put(db, 'recovery', recovery ? {...recovery, at: baseline.at, head: baseline.head} : null);
     put(db, 'recovery-summary', recovery ? {files: recovery.files.length, omitted: recovery.omitted} : null);
     for (const key of ['check', 'verification', 'acceptance', 'test-exception']) put(db, key, null);
-    put(db, 'task-progress', {at: baseline.at, dirty: baseline.dirty.length, changed: 0, lastChange: baseline.at,
+    put(db, 'task-progress', {at: baseline.at, kind: baseline.kind, dirty: baseline.dirty.length, changed: 0, lastChange: baseline.at,
       partial: baseline.partial, findings: 0, revision: null});
     logEvent(db, {event: 'checkpoint', code: 'baseline', details: {files: Object.keys(baseline.files).length, partial: baseline.partial}});
   });
@@ -246,13 +295,24 @@ export function exportRecovery(db, parent) {
   return {directory, files: manifest.files.length, omitted: recovery.omitted};
 }
 
-export async function checkWorkspace(db) {
+export async function checkWorkspace(db, {background = false} = {}) {
   const policy = readPolicy(db);
   const baseline = get(db, 'checkpoint');
   const scope = get(db, 'checkpoint-scope');
   const root = physicalPath(baseline?.root);
   if (!root || physicalPath(policy.root) !== root) throw Error('Capture a checkpoint for the selected workspace first.');
-  const current = await inspect(root);
+  const input = capture(root);
+  if (input.kind !== (baseline.kind ?? 'git')) throw Error('Folder tracking changed. Create a new checkpoint.');
+  const revisionKey = digest(JSON.stringify([input.files, input.head, input.dirty]));
+  const rulesKey = digest(JSON.stringify([policy.allowed, policy.forbidden, policy.maxFiles, policy.maxDeps, scope]));
+  const old = get(db, 'check');
+  // A background poll still hashes files. Only reuse a complete analysis under the same rules.
+  if (background && !input.partial && !old?.partial && old?.revision === revisionKey && old.rulesKey === rulesKey) {
+    const refreshed = {...old, at: Date.now()};
+    put(db, 'check', refreshed);
+    return refreshed;
+  }
+  const current = await inspect(input);
   if (physicalPath(readPolicy(db).root) !== root || get(db, 'checkpoint')?.at !== baseline.at) {
     throw Error('Checkpoint changed while scanning.');
   }
@@ -294,12 +354,11 @@ export async function checkWorkspace(db) {
     at: current.at, changed, addedDependencies, findings: findings.slice(0, 300), count: findings.length,
     unresolved: countReviewFindings(findings),
     partial: baseline.partial || current.partial, skipped: current.skipped,
-    revision: digest(JSON.stringify([current.files, current.head, current.dirty])),
+    revision: revisionKey, rulesKey,
   };
-  const old = get(db, 'check');
   if (old?.revision !== report.revision) put(db, 'acceptance', null);
   const priorProgress = get(db, 'task-progress');
-  put(db, 'task-progress', {at: baseline.at, dirty: baseline.dirty.length, changed: changed.length,
+  put(db, 'task-progress', {at: baseline.at, kind: current.kind, dirty: baseline.dirty.length, changed: changed.length,
     lastChange: old?.revision === report.revision ? (priorProgress?.lastChange ?? report.at) : report.at,
     partial: report.partial, findings: report.count, revision: report.revision});
   put(db, 'check', report);

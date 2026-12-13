@@ -40,6 +40,8 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
       - run: node --disable-warning=ExperimentalWarning scripts/desktop-smoke.mjs
         if: runner.os == 'Windows'
+      - run: npx --no-install electron scripts/onboarding-smoke.mjs
+        if: runner.os == 'Windows'
       - uses: actions/upload-artifact@v7
         with:
           name: bgent-${{ matrix.bundle }}

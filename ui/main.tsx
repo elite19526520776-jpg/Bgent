@@ -38,7 +38,7 @@ function ActivityTable({state, t, locale, act, compact = false}: Pick<Props, 'st
     {rows.length === 0 ? <Empty>{t('No events have been recorded for this source.', '此来源暂无事件。')}</Empty> :
       <div className="table-scroll"><table><thead><tr><th>{t('Event', '事件')}</th><th>{t('Source', '来源')}</th><th>{t('Time', '时间')}</th>
         {!compact && <th>{t('Evidence', '证据')}</th>}</tr></thead><tbody>{rows.map((row) => <tr key={row.id}>
-        <td><strong>{row.code && row.code !== 'read-ok' ? codeLabel(row.code, t) : row.event}</strong>
+        <td><strong>{row.code && row.code !== 'read-ok' ? codeLabel(row.code, t) : codeLabel(row.event, t)}</strong>
           {row.code && row.code !== 'read-ok' && <small>{row.event}</small>}</td>
         <td>{row.source === 'hook' && row.details.agent === 'claude-code' ? 'Claude Code Hook' : sourceName(row.source)}</td><td className="mono">{when(row.at, locale)}</td>
         {!compact && <td>{row.code === 'blocked-test-retry' && typeof row.details.matches === 'number' &&
@@ -52,26 +52,88 @@ function ActivityTable({state, t, locale, act, compact = false}: Pick<Props, 'st
   </>;
 }
 
-function Overview({state, t, locale, go}: Props & {go: (view: View) => void}) {
+function Overview({state, t, locale, go, act, busy}: Props & {go: (view: View) => void}) {
+  const blocked = busy || state.busy || state.managed.active || state.managed.connecting;
+  const {checkpoint, check, policy} = state;
+  if (!checkpoint && !state.install) return <div className="stack">
+    <section className="signal welcome">
+      <Icon name="activity" size={32}/>
+      <h2>{t('Follow Codex as it works', '直接监测 Codex 任务')}</h2>
+      <p>{t('See tool calls, repeated actions, failures and reported token use across local Codex projects. No folder setup required.',
+        '跨项目查看本机 Codex 的工具调用、重复操作、失败和已上报的 Token 用量。无需指定文件夹。')}</p>
+      <div className="actions">
+        <button className="signal-button" disabled={blocked} onClick={() => state.cli.version ? void act('hookInstall', 'tasks') : go('connections')}>
+          {busy ? t('Connecting…', '正在连接…') : state.cli.version ? t('Start monitoring Codex', '开始监测 Codex') : t('Find Codex', '查找 Codex')} <Icon name="arrow" size={17}/></button>
+        <span>{state.cli.version || t('Codex was not detected on this computer.', '尚未检测到本机 Codex。')}</span>
+      </div>
+    </section>
+    <Panel title={t('One-time setup', '首次连接')}>
+      <p>{t('Confirm the connection, then review Bgent under Settings → Hooks in Codex. Start a new task in any local project.',
+        '确认连接后，在 Codex 的“设置 → Hooks”里审核 Bgent。接下来，照常在任意本地项目里发起新任务即可。')}</p>
+      <p className="fine">{t('Activity stays on this computer. Monitoring alone does not read project files or block actions.',
+        '任务记录保存在本机。单独开启任务监测不会读取项目文件或拦截操作。')}</p>
+    </Panel>
+  </div>;
   const hookCount = state.totals.filter((row) => row.source === 'hook').reduce((sum, row) => sum + row.count, 0);
   const blockCount = state.totals.filter((row) => row.code.startsWith('blocked-')).reduce((sum, row) => sum + row.count, 0);
   const live = state.listener && Date.now() - state.listener.at < 20 * 60_000;
+  const folderOnly = state.install && !state.install.tasks;
+  const switchable = state.userHooks && state.healthy && (folderOnly || policy.root);
   return <>
-    <div className="overview-top"><section className="signal">
-      <div className="signal-top"><span>{t('Official client supervision', '官方客户端监督')}</span>
-        <span className={'signal-state ' + (live && !state.policy.paused ? 'is-live' : '')}><i/>{state.policy.paused ? t('Paused', '已暂停') :
-          live ? t('Receiving events', '近期收到事件') : state.listener ? t('Last seen earlier', '事件已超出活跃窗口') :
-            state.install ? t('Awaiting first event', '等待首个事件') : t('Hooks not installed', 'Hooks 尚未安装')}</span></div>
-      <h2>{state.listener ? t('Codex event stream', 'Codex 事件流') : t('Connect your workspace', '连接你的工作区')}</h2>
-      <p>{state.listener ? state.listener.event + ' · ' + when(state.listener.at, locale) :
-        t('Link Codex Desktop or CLI and verify the first hook event.', '配置 Codex Desktop 或 CLI，验证是否收到首个 Hook 事件。')}</p>
-      <div className="signal-bottom"><Stream events={state.events} t={t}/><button className="signal-button" onClick={() => go('connections')}>
-        {t('Connections', '接入管理')} <Icon name="arrow" size={16}/></button></div>
+    {checkpoint && !state.install && <Panel title={nameOf(policy.root)} className="folder-status" extra={<Pill tone={policy.paused || !state.watch || state.scanError ? 'caution' : 'positive'}>
+      {state.scanError ? t('Check failed', '检查失败') : policy.paused ? t('Paused', '已暂停') : state.watch ? t('Watching files', '正在检查文件') : t('Manual checks', '手动检查')}</Pill>}>
+      <p className="path">{policy.root}</p>
+      {state.scanError ? <p role="alert" className="error-text">{state.scanError}</p> :
+        <p>{check ? t(check.changed.length + ' files changed · ' + check.count + ' new findings', check.changed.length + ' 个文件有变化 · ' + check.count + ' 个新增问题') :
+          t('Recorded ' + checkpoint.count + ' files. Open this folder in your editor or Codex and save a change.',
+            '已记录 ' + checkpoint.count + ' 个文件。用编辑器或 Codex 打开这个文件夹，试着保存一次修改。')}
+          {check && <span className="fine"> · {when(check.at, locale)}</span>}</p>}
+      {!!check?.changed.length && !state.scanError && <ul className="files">{check.changed.slice(0, 5).map(path => <li key={path}>{path}</li>)}</ul>}
+      {!!check?.findings.length && !state.scanError && <p className="note">{codeLabel(check.findings[0].code, t)}
+        {check.findings[0].path && <> · {check.findings[0].path}</>}</p>}
+      {(checkpoint.partial || check?.partial) && <p className="note">{t('Some files could only be checked in part.', '部分文件未能完整检查。')}</p>}
+      <div className="actions">
+        <button className="primary" disabled={blocked} onClick={() => void act('scan')}>{state.busy ? t('Checking…', '检查中…') : t('Check now', '立即检查')}</button>
+        <button className="secondary" onClick={() => void act('openFolder')}>{t('Open folder', '打开文件夹')}</button>
+        <button className="secondary" disabled={blocked} onClick={() => void act('workspace')}>{t('Switch folder', '更换文件夹')}</button>
+        <button className="text-button" onClick={() => go('workspace')}>{t('Details and settings', '查看详情与设置')} <Icon name="arrow" size={15}/></button>
+      </div>
+    </Panel>}
+    <section className="signal">
+      <div className="signal-top"><span>{state.install?.tasks ? t('All local Codex projects', '本机所有 Codex 项目') : t('Codex connection', 'Codex 连接')}</span>
+        <span className={'signal-state ' + (live && !policy.paused ? 'is-live' : '')}><i/>{policy.paused ? t('Paused', '已暂停') :
+          live ? t('Receiving events', '近期收到事件') : state.listener ? t('No recent events', '近期暂无操作') :
+            state.install ? (state.healthy ? t('Awaiting first event', '等待首个事件') : t('Check connection', '需要检查连接')) : t('Not connected', '未连接')}</span></div>
+      <h2>{folderOnly && state.healthy ? t('Monitoring one project', '当前仅监测一个项目') :
+        state.listener ? t('Codex task activity', 'Codex 任务动态') : state.healthy ? t('Waiting for Codex', '等待 Codex 任务') : t('Connect Codex', '连接 Codex')}</h2>
+      <p>{folderOnly && state.healthy ? (state.userHooks ?
+          t('Your previous connection filters out other projects. Switch to follow all local tasks and stop file checks.', '旧设置会过滤其他项目的任务。切换后将直接监测所有本地 Codex 任务，停止文件扫描，保留原检查点。') :
+          t('Remove the project connection in Connections, then select All local Codex tasks.', '请在接入管理里移除项目连接，再选择“所有本地 Codex 任务”。')) :
+        state.listener ? codeLabel(state.listener.event, t) + ' · ' + when(state.listener.at, locale) :
+        state.otherProject ? t('Remove the old project connection in Connections first.', '请在接入管理中移除旧项目的连接。') :
+        state.install && !state.healthy ? t('The configuration changed. Check Connections.', '连接配置已变化，请在接入管理中检查。') :
+        state.install ? t('Start a local task. If no events arrive, review Bgent in Codex Settings → Hooks or CLI /hooks.', '在任意本地项目发起任务即可。如果没有收到事件，请在 Codex 的“设置 → Hooks”或命令行 /hooks 中审核 Bgent。') :
+        state.cli.version ? t('Monitor task events from local Codex sessions across projects.', '直接查看本机不同项目的 Codex 任务动态。') :
+        t('Codex was not detected. Local file checks work on their own.', '未检测到 Codex，文件检查仍可独立使用。')}</p>
+      <div className="signal-bottom"><Stream events={state.events} t={t}/>
+        {switchable && <button className="signal-button" disabled={blocked} onClick={() => void act('hookInstall', 'tasks')}>{t('Switch to task monitoring only', '仅监测 Codex 任务')}</button>}
+        {!state.install && state.cli.version && <button className="signal-button" disabled={blocked} onClick={() => void act('hookInstall', 'tasks')}>{t('Start monitoring Codex', '开始监测 Codex')}</button>}
+        <button className="signal-button" onClick={() => go('connections')}>{t('Connections', '接入管理')} <Icon name="arrow" size={16}/></button></div>
     </section>
-    <section className="quick-workspace"><Icon name="folder" size={23}/><h2>{state.policy.root ? nameOf(state.policy.root) : t('Workspace', '工作区')}</h2>
-      <p>{state.policy.root || t('Select a Git repository to enable workspace supervision.', '选择 Git 仓库，启用工作区监督。')}</p>
-      <button className="secondary" onClick={() => go('workspace')}>{state.policy.root ? t('Review workspace', '查看工作区') : t('Set up workspace', '设置工作区')} <Icon name="arrow" size={15}/></button>
-    </section></div>
+    {state.install?.tasks && <Panel className="task-list" title={t('Recent Codex tasks', '最近的 Codex 任务')}>
+      {state.tasks.length === 0 ? <Empty>{t('Waiting for Codex to report a task.', '等待 Codex 上报任务。')}</Empty> :
+        <div className="table-scroll"><table><thead><tr>
+          {[t('Task', '任务'), t('Last event', '最后动态'), t('Tools', '工具调用'), t('Repeats', '重复'), t('Failures', '失败'), 'Token', t('Updated', '更新时间')].map(label => <th key={label}>{label}</th>)}
+        </tr></thead><tbody>{state.tasks.map(task => <tr key={task.id}>
+          <td className="mono">#{task.id.slice(0, 6)}</td>
+          <td>{codeLabel(task.event, t)}{task.tool && <small>{task.tool}</small>}{task.status && <small>{codeLabel(task.status, t)}</small>}</td>
+          <td>{task.tools}</td><td>{task.repeats}</td><td>{task.failures}</td>
+          <td>{number(task.tokens, locale)}{task.missingUsage > 0 && task.tokens != null && <small>{t('Partial', '部分上报')}</small>}</td>
+          <td>{when(task.at, locale)}</td>
+        </tr>)}</tbody></table></div>}
+      <p className="fine">{t('Each row is one reported turn. A stop marks the end of a turn. Missing usage is shown as —.',
+        '每行代表一轮任务。轮次结束不代表验收通过。未上报的用量显示为 —。')}</p>
+    </Panel>}
     <div className="metrics">
       <div><span>{t('Retained hook events', '已留存 Hook 事件')}</span><strong>{number(hookCount, locale)}</strong></div>
       <div><span>{t('Audited denials', '已审计的拦截')}</span><strong>{number(blockCount, locale)}</strong></div>
@@ -85,7 +147,7 @@ function Overview({state, t, locale, go}: Props & {go: (view: View) => void}) {
 }
 
 function Connections({state, act, t, locale, busy}: Props) {
-  const [scope, setScope] = useState('project');
+  const [scope, setScope] = useState('tasks');
   const [result, setResult] = useState('');
   const [pid, setPid] = useState('');
   async function probe() {
@@ -103,7 +165,10 @@ function Connections({state, act, t, locale, busy}: Props) {
     </Panel>
     <Panel title={t('Official Hooks', '官方 Hooks')} extra={<Pill tone={state.listener ? 'positive' : ''}>
       {state.listener ? t('Receipt verified', '已收到事件') : state.install ? (state.healthy ? t('Awaiting event', '等待事件') : t('Configuration changed', '配置已变化')) : t('Unconfigured', '未配置')}</Pill>}>
-      <p>{t('Install for a trusted project or your Codex user configuration. Bgent monitors the selected Git workspace.', '可安装到受信任的项目或 Codex 用户配置。Bgent 监督当前所选 Git 工作区。')}</p>
+      <p>{state.install && !state.install.tasks ? (state.userHooks && state.healthy ?
+          t('Choose Switch to task monitoring only in Overview to keep your existing user hooks.', '在总览点击“仅监测 Codex 任务”即可沿用现有连接。') :
+          t('Only your selected folder is monitored. Remove this connection to enable all local tasks.', '目前只监测所选文件夹。移除此连接后可改为监测所有本地任务。')) :
+        t('Monitor local Codex tasks across projects without choosing a folder. File checks and blocking require a separate workspace.', '直接监测跨项目的本机 Codex 任务，无需选择文件夹。文件检查和拦截需要单独设置工作区。')}</p>
       <p>{t('CLI: review with /hooks. Desktop: select Review hooks or Settings → Hooks. Start or resume a local session after reviewing.', 'CLI 使用 /hooks 审核。桌面端选择“审核 Hooks”或“设置 → Hooks”。审核后启动或恢复本地会话。')}</p>
       {state.install && <><div className="path">{state.install.path}</div>
         {state.install.backup && <p className="fine">{t('Latest backup', '最近备份')} <code>{state.install.backup}</code></p>}
@@ -111,14 +176,14 @@ function Connections({state, act, t, locale, busy}: Props) {
       {state.listener && <p>{t('Latest verified receipt', '最近一次已验证收件')} <strong>{state.listener.event}</strong> <time>{when(state.listener.at, locale)}</time></p>}
       <div className="actions">
         {!state.install && <label className="inline-label">{t('Install scope', '安装范围')} <select value={scope} onChange={(e) => setScope(e.target.value)}>
-          <option value="project">{t('Trusted project', '受信任的项目')}</option><option value="user">{t('Codex user', 'Codex 用户')}</option>
+          <option value="tasks">{t('All local Codex tasks', '所有本地 Codex 任务')}</option>
+          <option disabled={!state.policy.root} value="project">{t('Selected project only', '仅所选项目')}</option><option disabled={!state.policy.root} value="user">{t('User hooks for selected folder', '用户配置，仅所选文件夹')}</option>
         </select></label>}
-        {!state.install && <button className="primary" disabled={busy || !state.policy.root || !state.cli.version} onClick={() => void act('hookInstall', scope, t('Hooks merged. Review them in Codex.', 'Hooks 已合并，请在 Codex 中审核。'))}>{t('Install hooks', '安装 Hooks')}</button>}
+        {!state.install && <button className="primary" disabled={busy || !state.cli.version} onClick={() => void act('hookInstall', scope, t('Review Bgent in Codex.', '请在 Codex 中审核 Bgent。'))}>{t('Connect Codex', '连接 Codex')}</button>}
         {state.install && <><button className="secondary" disabled={busy} onClick={() => void probe()}>{t('Check discovery', '检测配置发现')}</button>
           <button className="secondary danger" disabled={busy} onClick={() => void act('hookRemove', undefined, t('Bgent hooks removed.', '已移除 Bgent Hooks。'))}>{t('Remove hooks', '移除 Hooks')}</button></>}
       </div>
       {result && <p role="status" className="note">{result}</p>}
-      {!state.policy.root && <p className="fine">{t('Choose a Git workspace in Workspace before installing.', '先在工作区页面选择 Git 仓库。')}</p>}
     </Panel>
     <Panel title={t('Claude Code project hooks', 'Claude Code 项目 Hooks')} extra={<Pill tone={state.claudeListener ? 'positive' : ''}>
       {state.claudeListener ? t('Receipt verified', '已收到事件') : state.claudeInstall ?
@@ -134,7 +199,7 @@ function Connections({state, act, t, locale, busy}: Props) {
           {t('Install Claude hooks', '安装 Claude Hooks')}</button>}</div>
     </Panel>
     <Panel title={t('Limited compatibility', '有限兼容')} extra={<Pill>{t('Read-only', '只读')}</Pill>}>
-      <p>{t('Watch new event metadata in a local Codex JSONL log you select. Git monitoring is available in Workspace.', '增量读取你选定的本地 Codex JSONL 日志事件元数据。Git 监控在工作区页面开启。')}</p>
+      <p>{t('Watch new event metadata in a local Codex JSONL log you select. File monitoring is available in Workspace.', '增量读取你选定的本地 Codex JSONL 日志事件元数据。文件监控在工作区页面开启。')}</p>
       {state.log.path && <p className="path">{state.log.path}</p>}
       {state.log.error && <p role="alert" className="error-text">{state.log.error}</p>}
       <div className="actions"><button className="secondary" disabled={busy} onClick={() => void act('logChoose')}>{t('Choose JSONL log', '选择 JSONL 日志')}</button>
@@ -172,10 +237,23 @@ function Workspace({state, act, t, locale, busy}: Props) {
   const check = state.check;
   const verification = state.verification;
   return <div className="stack">
-    <Panel title={t('Git repository', 'Git 仓库')} extra={<button className="secondary" disabled={blocked || state.managed.active} onClick={() => void act('workspace')}>{t('Choose workspace', '选择工作区')}</button>}>
-      <p className="path">{state.policy.root || t('Select the repository you want Bgent to monitor.', '选择希望 Bgent 监督的仓库。')}</p>
+    <Panel title={t('Project folder', '项目文件夹')} extra={<button className="secondary" disabled={blocked || state.managed.active} onClick={() => void act('workspace')}>{t('Choose folder', '选择文件夹')}</button>}>
+      {!hasRoot && state.savedFolder && <>
+        <p>{t('File checks are off. Your previous checkpoint is saved.', '文件检查已关闭，原检查点已保留。')}</p>
+        <p className="path">{state.savedFolder}</p>
+        <button className="secondary" disabled={blocked || state.managed.active} onClick={() => void act('workspace', 'resume')}>
+          {t('Resume folder checks', '恢复文件夹检查')}</button>
+      </>}
+      {!hasRoot && !state.savedFolder && <button className="secondary" disabled={blocked || state.managed.active} onClick={() => void act('workspace', 'new')}>
+        {t('Create empty folder in Documents', '在“文档”中新建空文件夹')}</button>}
+      {hasRoot && <p className="path">{state.policy.root}</p>}
+      {hasRoot && state.install?.tasks && <button className="secondary" disabled={blocked || state.managed.active} onClick={() => void act('hookInstall', 'tasks')}>
+        {t('Switch to task monitoring only', '仅监测 Codex 任务')}</button>}
+      {state.scanError && <p role="alert" className="error-text">{state.scanError}</p>}
       <label className="check-label"><input type="checkbox" checked={state.watch} disabled={!state.checkpoint || busy}
-        onChange={(event) => void act('watch', event.target.checked)}/>{t('Monitor Git and files in the background', '在后台监督 Git 和文件变更')}</label>
+        onChange={(event) => void act('watch', event.target.checked)}/>{t('Check files automatically in the background', '在后台自动检查文件变化')}</label>
+      {state.checkpoint?.kind === 'folder' && <p className="fine">{t('Folder checks skip dotfiles, links, common build and dependency folders, and some credentials. Git-based retry blocking is unavailable.',
+        '普通文件夹会跳过点号开头的文件和目录、链接、常见构建和依赖目录以及部分凭据文件。依赖 Git 的测试重试拦截不可用。')}</p>}
     </Panel>
     <Panel title={t('Task checkpoint', '任务检查点')} extra={state.checkpoint && <Pill tone="positive">{when(state.checkpoint.at, locale)}</Pill>}>
       <form className="form-grid" onSubmit={(event) => {
@@ -199,7 +277,8 @@ function Workspace({state, act, t, locale, busy}: Props) {
           {t('Keep a local recovery copy of eligible files (up to 8 MiB)', '保留符合条件的文件恢复副本（最多 8 MiB）')}</label>
         <div className="actions span-all"><button className="primary" disabled={!hasRoot || blocked || state.managed.active}>
           {state.checkpoint ? t('Replace checkpoint', '重新建立检查点') : t('Capture checkpoint', '建立检查点')}</button>
-          {state.checkpoint && <span className="fine">{state.checkpoint.count} {t('indexed files', '个已索引文件')} · {state.checkpoint.dirty.length} {t('existing local changes', '个初始本地变更')}</span>}</div>
+          {state.checkpoint && <span className="fine">{state.checkpoint.count} {t('indexed files', '个已索引文件')}
+            {state.checkpoint.kind === 'git' && <> · {state.checkpoint.dirty.length} {t('existing local changes', '个初始本地变更')}</>}</span>}</div>
       </form>
       {state.recovery && <div className="actions"><Pill>{state.recovery.files} {t('files captured', '个文件已保存')}</Pill>
         {!!state.recovery.omitted && <Pill tone="caution">{state.recovery.omitted} {t('omitted', '个文件未保存')}</Pill>}
@@ -312,7 +391,7 @@ function Protection({state, act, t, busy}: Props) {
         '严格模式下，单独执行的测试命令在同一轮连续失败 ' + draft.failures + ' 次且报错一致时，可拦截下一次重试。与重复读取共用每轮干预次数和冷却时间。')}</p>}
     </Panel>
     <Panel title={t('Workspace scope', '工作区范围')}>
-      <p>{t('Use one repository-relative directory or file per line. Empty allowed paths permit the workspace, subject to forbidden paths.', '每行一个仓库相对目录或文件。允许列表为空时，工作区内除禁止路径外均可修改。')}</p>
+      <p>{t('Use one project-relative directory or file per line. Empty allowed paths permit the workspace, subject to forbidden paths.', '每行一个相对项目的目录或文件。允许列表为空时，工作区内除禁止路径外均可修改。')}</p>
       <div className="form-grid"><label>{t('Allowed paths', '允许路径')}<textarea rows={3} value={allowed} onChange={(e) => setAllowed(e.target.value)}/></label>
         <label>{t('Forbidden paths', '禁止路径')}<textarea rows={3} value={forbidden} onChange={(e) => setForbidden(e.target.value)}/></label></div>
     </Panel>
@@ -436,9 +515,9 @@ function App() {
     }
   };
   const tabs: {id: View; icon: string; name: string; title: string; subtitle: string}[] = [
-    {id: 'overview', icon: 'home', name: t('Overview', '总览'), title: t('Supervision overview', '监督总览'), subtitle: t('Track Codex activity and review your workspace from one place.', '集中查看 Codex 活动与工作区状态。')},
+    {id: 'overview', icon: 'home', name: t('Overview', '总览'), title: t('Supervision overview', '监督总览'), subtitle: t('Follow Codex tasks and reported usage on this computer.', '查看本机 Codex 任务进展和已上报的用量。')},
     {id: 'connections', icon: 'plug', name: t('Connections', '接入管理'), title: t('Codex connections', 'Codex 接入'), subtitle: t('Install official Hooks and check that events arrive.', '安装官方 Hooks 并验证事件接收。')},
-    {id: 'workspace', icon: 'folder', name: t('Workspace', '工作区'), title: t('Workspace checks', '工作区检查'), subtitle: t('Compare new work with your Git checkpoint and acceptance criteria.', '用 Git 检查点和验收标准核对本次变更。')},
+    {id: 'workspace', icon: 'folder', name: t('Workspace', '工作区'), title: t('Workspace checks', '工作区检查'), subtitle: t('Compare new work with your checkpoint and acceptance criteria.', '用检查点和验收标准核对本次变更。')},
     {id: 'policy', icon: 'shield', name: t('Protection', '保护策略'), title: t('Protection rules', '保护策略'), subtitle: t('Set the limits and decide which actions Bgent can take.', '设置阈值并决定 Bgent 可执行的干预。')},
     {id: 'managed', icon: 'terminal', name: t('Managed Codex', '受管理 Codex'), title: t('Managed Codex', '受管理 Codex'), subtitle: t('Manage Bgent-owned Codex sessions and inspect official usage.', '管理 Bgent 创建的会话并查看官方用量。')},
     {id: 'activity', icon: 'activity', name: t('Activity', '活动'), title: t('Supervision activity', '监督活动'), subtitle: t('Review retained events, decisions, and their evidence.', '查看已留存的事件、决策和证据。')},

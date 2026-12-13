@@ -1,4 +1,5 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { absoluteFile, git, regularFile } from './git.mjs';
 import { digest } from './store.mjs';
@@ -85,6 +86,9 @@ export function failedTestDigest(value, result) {
 }
 
 export function workspaceFingerprint(root) {
+  if (!existsSync(join(root, '.git')) || git(root, ['rev-parse', '--show-prefix'], {timeout: 350}).trimEnd()) {
+    throw Error('Test retry protection requires a Git root.');
+  }
   // Include HEAD even for a clean tree. Pin the diff to that same revision.
   const status = git(root, ['status', '--porcelain=v2', '-z', '--branch', '--no-ahead-behind',
     '--no-renames', '--ignore-submodules=none', '--untracked-files=all'], {timeout: 350, maxBuffer: 128 * 1024});

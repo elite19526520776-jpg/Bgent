@@ -9,8 +9,9 @@ try {
   try {
     let value;
     switch (workerData.operation) {
+      case 'select': value = await makeCheckpoint(db, workerData.data, {select: true}); break;
       case 'checkpoint': value = await makeCheckpoint(db, workerData.data); break;
-      case 'scan': value = await checkWorkspace(db); break;
+      case 'scan': value = await checkWorkspace(db, workerData.data); break;
       case 'recovery': value = exportRecovery(db, workerData.data); break;
       case 'revision': value = revision(workerData.data); break;
       default: throw Error('Unknown analysis operation.');

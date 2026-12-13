@@ -41,6 +41,20 @@ export function Stream({events, t}: {events: Activity[]; t: Translate}) {
 }
 
 const messages: Record<string, [string, string]> = {
+  SessionStart: ['Session started', '会话已启动'],
+  SessionEnd: ['Session ended', '会话已结束'],
+  UserPromptSubmit: ['Task submitted', '任务已提交'],
+  PreModelRequest: ['Model requested', '已请求模型'],
+  PostModelRequest: ['Model response', '模型请求结束'],
+  PreToolUse: ['Tool requested', '请求调用工具'],
+  PostToolUse: ['Tool returned', '工具已返回'],
+  PreCompact: ['Compaction started', '开始压缩上下文'],
+  PostCompact: ['Compaction ended', '上下文压缩结束'],
+  SubagentStart: ['Subagent started', '子任务开始'],
+  SubagentStop: ['Subagent stopped', '子任务结束'],
+  Stop: ['Turn ended', '轮次结束'],
+  Interrupt: ['Turn interrupted', '轮次已中断'],
+  cancelled: ['Cancelled', '已取消'],
   'repeat-read': ['Repeated read of unchanged content', '重复读取未变更的内容'],
   'blocked-repeat': ['Redundant read declined', '已拦截重复读取'],
   'blocked-test-retry': ['Repeated failing test declined', '已拦截重复失败的测试'],

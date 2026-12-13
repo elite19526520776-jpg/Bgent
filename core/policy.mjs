@@ -84,21 +84,48 @@ export function tokenCounts(data) {
   };
 }
 
+// A bounded local summary per Codex turn. Never retain prompt text, commands or output here.
+function recordTurn(db, context, summary, result, repeat) {
+  const {event, session, turn} = context;
+  if (!turn) return;
+  const id = digest(session + ':' + turn).slice(0, 16);
+  const tasks = get(db, 'codex-tasks', []);
+  const task = tasks.find(item => item.id === id) ?? {
+    id, tools: 0, failures: 0, repeats: 0, requests: 0, tokens: null, missingUsage: 0,
+  };
+  if (event === 'PreToolUse') task.tools++;
+  if (event === 'PostToolUse' && result?.code > 0) task.failures++;
+  if (repeat) task.repeats++;
+  if (event === 'PostModelRequest') {
+    task.requests++;
+    if (summary.status === 'failed') task.failures++;
+    if (summary.usage?.total == null) task.missingUsage++;
+    else task.tokens = (task.tokens ?? 0) + summary.usage.total;
+  }
+  task.at = Date.now();
+  task.event = event;
+  task.tool = summary.tool;
+  task.status = summary.status;
+  put(db, 'codex-tasks', [task, ...tasks.filter(item => item.id !== id)].slice(0, 12));
+}
+
 export function processHook(db, payload, installId = '', agent = 'codex') {
   const value = normalizeHook(payload, agent);
   const event = value?.hook_event_name;
   if (!HOOK_EVENTS.includes(event) || typeof value.cwd !== 'string' || !value.session_id) return {};
   const policy = readPolicy(db);
   if (installId && policy[identityField(agent)] !== installId) return {};
-  const cwd = physicalPath(value.cwd);
+  const monitor = agent === 'codex' && !!installId && get(db, 'installation')?.tasks === true;
   const root = physicalPath(policy.root);
-  if (!root || !cwd || !inside(root, cwd)) return {};
+  const cwd = root && physicalPath(value.cwd);
+  const passive = !root || !cwd || !inside(root, cwd);
+  if (passive && !monitor) return {};
   const session = key(agent === 'codex' ? value.session_id : agent + '\0' + value.session_id);
   const prompt = agent === 'claude-code' && db.prepare("SELECT id FROM events WHERE session=? AND event='UserPromptSubmit' ORDER BY id DESC LIMIT 1").get(session);
   const context = {event, source: 'hook', session, turn: key(value.turn_id) || (prompt ? key(session + ':' + prompt.id) : '')};
   const argumentsDigest = value.tool_input ? digest(JSON.stringify([payload.tool_name, value.tool_input])) : '';
   const isTool = event === 'PreToolUse' || event === 'PostToolUse';
-  const op = isTool ? operation(value, root, cwd, agent) : null;
+  const op = isTool && !passive ? operation(value, root, cwd, agent) : null;
   let state = '';
   let contents = null;
   try {
@@ -112,12 +139,14 @@ export function processHook(db, payload, installId = '', agent = 'codex') {
         }
       }
     }
-    else if (op?.kind === 'test' || op?.kind === 'local') state = workspaceFingerprint(root);
+    else if ((op?.kind === 'test' || op?.kind === 'local') && get(db, 'task-progress')?.kind !== 'folder') {
+      state = workspaceFingerprint(root);
+    }
   } catch {}
   const pre = event === 'PreToolUse';
   const toolId = key(value.tool_use_id);
   const result = event === 'PostToolUse' ? toolResult(value.tool_response) : null;
-  let edits = pre && value.tool_name === 'apply_patch'
+  let edits = pre && !passive && value.tool_name === 'apply_patch'
     ? editPaths(value.tool_input?.command, root, cwd) : [];
   if (pre && agent === 'claude-code' && typeof value.edit_path === 'string') {
     const edit = absoluteFile(root, cwd, value.edit_path);
@@ -139,9 +168,22 @@ export function processHook(db, payload, installId = '', agent = 'codex') {
     if (installId && current[identityField(agent)] !== installId) return {};
     if (current.root !== policy.root) return {};
     const managed = agent === 'codex' && installId && get(db, 'managed-threads', []).some((item) => item.id === value.session_id);
-    if (installId && !managed) put(db, 'hook-seen-' + installId, {at: Date.now(), event, agent});
     if (current.paused) return {};
+    if (installId && !managed) put(db, 'hook-seen-' + installId, {at: Date.now(), event, agent});
     if (modelUsage) put(db, 'hook-usage', {usage: modelUsage, at: Date.now()});
+    if (passive) {
+      const ident = isTool && toolId ? digest(JSON.stringify([toolId, value.agent_id, installId])) : '';
+      if (ident && db.prepare('SELECT 1 FROM events WHERE session=? AND turn=? AND event=? AND ident=?')
+        .get(session, context.turn, event, ident)) return {};
+      const fingerprint = isTool && argumentsDigest ? digest(JSON.stringify([installId, value.cwd, value.agent_id, argumentsDigest])) : '';
+      const repeated = event === 'PostToolUse' && !!context.turn && !!fingerprint &&
+        db.prepare("SELECT COUNT(*) AS n FROM events WHERE session=? AND turn=? AND event='PostToolUse' AND fingerprint=?")
+          .get(session, context.turn, fingerprint).n >= current.repeat - 1;
+      const code = repeated ? 'repeat-operation' : result?.code > 0 ? 'tool-failure' : '';
+      if (!managed) recordTurn(db, context, summary, result, repeated);
+      logEvent(db, {...context, ident, fingerprint, code, details: {...summary, passive: true, exitCode: result?.code}});
+      return {};
+    }
     const progress = isTool ? get(db, 'task-progress') : null;
     const epoch = progress?.at ?? null;
     const scopedSession = digest(JSON.stringify([context.session, key(value.agent_id), root, cwd, epoch]));
@@ -162,6 +204,7 @@ export function processHook(db, payload, installId = '', agent = 'codex') {
     if (seen && (seen.code !== 'test-exception-used' || JSON.parse(seen.details).expires > Date.now())) {
       return stillAuthorized(seen.code, current) ? responseFor(seen.code) : {};
     }
+    if (monitor && !managed && !hasEvidence) recordTurn(db, context, summary, result, false);
     if (policyScope && stillAuthorized('blocked-scope', current)) {
       logEvent(db, {...context, ident, code: 'blocked-scope', details: {agent, path: policyScope}});
       return responseFor('blocked-scope');
@@ -245,6 +288,8 @@ export function processHook(db, payload, installId = '', agent = 'codex') {
       summary.threshold = adaptive.threshold;
       summary.adaptiveReason = adaptive.reason;
     }
+    if (monitor && !managed) recordTurn(db, context, summary, result,
+      ['repeat-read', 'repeat-operation', 'blocked-repeat', 'blocked-test-retry'].includes(code));
     logEvent(db, {...evidenceContext, code, details: summary});
     return responseFor(code);
   });

@@ -6,10 +6,11 @@ Bgent is a local-first desktop supervisor for AI coding agents. It uses official
 
 ## Quick start
 
-1. Install the package for your platform. Install Git and an official Codex CLI if your machine does not already have them.
-2. Open **Workspace**, choose a Git repository, and capture a checkpoint with a goal and acceptance criteria.
-3. In **Connections**, install the Codex hooks. Review them with Codex CLI's `/hooks` or the Desktop hook review interface. Start a local session in the chosen workspace, then confirm the event receipt in Bgent.
-4. Use **Observe** first. Choose **Balanced** or **Strict** and enable individual permissions when you want Bgent to intervene.
+1. Install Bgent and click **Start monitoring Codex** in **Overview**. Confirm the addition to your Codex user settings. No project selection or Git setup is required.
+2. Review and trust Bgent in Codex Desktop **Settings → Hooks** or CLI `/hooks`. Start a local task in any project.
+3. Check **Recent Codex tasks** for tool activity, repeated operations, failures and reported token usage. An empty list means no task turn has been received yet.
+
+Task monitoring alone observes activity without reading files or blocking tools. **Workspace** adds optional file checks and scoped protection. Existing folder-only connections stay restricted until you explicitly switch. See [setup, coverage and advanced controls](docs/usage.md).
 
 Claude Code users can install project-local hooks in **Connections** and review them in Claude Code. The managed session interface is for Codex. [Codex hook documentation](https://learn.chatgpt.com/docs/hooks) · [Claude Code hook documentation](https://code.claude.com/docs/en/hooks)
 

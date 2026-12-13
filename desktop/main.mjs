@@ -1,6 +1,6 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, session, Tray } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, session, shell, Tray } from 'electron';
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, realpathSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdtempSync, realpathSync, readdirSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
@@ -8,10 +8,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 
 import { AppServer, ManagedCodex } from '../core/app-server.mjs';
-import { gitBinary, locate, repoRoot, runCheck, sameWorkspacePath } from '../core/git.mjs';
+import { gitBinary, locate, runCheck, sameWorkspacePath } from '../core/git.mjs';
 import { configureHooks, installationHealthy, makeHandler, supportedEvents } from '../core/hooks-config.mjs';
 import { generateRules, renderRules } from '../core/rules.mjs';
-import { get, logEvent, openStore, put, readPolicy, savePolicy, snapshot, transaction } from '../core/store.mjs';
+import { get, logEvent, openStore, put, readPolicy, restoreFolder, savePolicy, snapshot, transaction, useTaskMonitor } from '../core/store.mjs';
 import { LogReader } from '../core/log-reader.mjs';
 import { codexResources } from '../core/resources.mjs';
 import { buildCheckpointBrief, buildEfficiencyReport, taskEvidence } from '../core/report.mjs';
@@ -30,6 +30,8 @@ let window;
 let tray;
 let quitting = false;
 let scanBusy = false;
+let scanError = '';
+let selecting = false;
 let verifyBusy = false;
 let stopSeen = 0;
 let alertSeen = 0;
@@ -113,7 +115,16 @@ async function scan(operation, data) {
   if (scanBusy || verifyBusy) throw Error('A workspace operation is already running.');
   scanBusy = true;
   try {
-    return await worker(operation, data);
+    const result = await worker(operation, data);
+    if (operation !== 'recovery') scanError = '';
+    return result;
+  } catch (error) {
+    let message = error.message;
+    if (message.startsWith('Folder too large')) message = t(message, '文件太多，请选择更小的项目文件夹。');
+    else if (message.startsWith('Folder tracking changed')) message = t(message, '文件跟踪方式已变化，请在工作区重新建立检查点。');
+    else if (/EACCES|EPERM|ENOENT/.test(message)) message = t('Cannot read this folder. Check its location and permissions.', '无法读取文件夹，请检查位置和访问权限。');
+    if (operation === 'scan') scanError = message;
+    throw Error(message);
   } finally {
     scanBusy = false;
     lastScan = Date.now();
@@ -121,8 +132,8 @@ async function scan(operation, data) {
 }
 
 function configPath(scope, agent) {
-  if (scope === 'user') return join(codeHome, 'hooks.json');
-  if (scope !== 'project' || !readPolicy(db).root) throw Error('Choose a Git workspace for project hooks.');
+  if (agent === 'codex' && (scope === 'tasks' || scope === 'user')) return join(codeHome, 'hooks.json');
+  if (scope !== 'project' || !readPolicy(db).root) throw Error('Choose a project folder first.');
   const root = readPolicy(db).root;
   const config = join(root, agent === 'claude-code' ? '.claude' : '.codex');
   if (existsSync(config) && (lstatSync(config).isSymbolicLink() || realpathSync(config) !== config)) {
@@ -141,9 +152,12 @@ async function permission(message, detail, confirmLabel) {
 function currentState() {
   const state = snapshot(db);
   const installed = get(db, 'installation');
-  const healthy = installationHealthy(installed);
+  const otherProject = !!installed && installed.path !== join(codeHome, 'hooks.json') &&
+    !sameWorkspacePath(dirname(dirname(installed.path)), state.policy.root);
+  const healthy = !otherProject && installationHealthy(installed);
   const claudeHealthy = installationHealthy(get(db, 'claude-installation'));
-  return {...state, version: app.getVersion(), platform: process.platform, locale: app.getLocale(), cli: codexInfo(), healthy,
+  const userHooks = installed?.path === join(codeHome, 'hooks.json');
+  return {...state, scanError, otherProject, userHooks, version: app.getVersion(), platform: process.platform, locale: app.getLocale(), cli: codexInfo(), healthy,
     listener: healthy ? state.listener : null, managed: managed.state(),
     claudeHealthy, claudeListener: claudeHealthy ? state.claudeListener : null,
     evidence: taskEvidence(db), log: {path: logReader.path, counts: logReader.counts, error: logReader.error}, resource, busy: scanBusy || verifyBusy,
@@ -152,7 +166,7 @@ function currentState() {
 
 let configBusy = false;
 async function updateHooks(operation, scope, agent = 'codex') {
-  if (configBusy) throw Error('A hooks operation is already running.');
+  if (configBusy || selecting) throw Error('Finish the current setup first.');
   configBusy = true;
   try {
     const installationKey = agent === 'claude-code' ? 'claude-installation' : 'installation';
@@ -160,19 +174,37 @@ async function updateHooks(operation, scope, agent = 'codex') {
     const installed = get(db, installationKey);
     const previousId = readPolicy(db)[field];
     const path = operation === 'remove' ? installed?.path : configPath(scope, agent);
-    if (!path || !readPolicy(db).root) throw Error('Choose the Git workspace to supervise.');
+    const tasks = agent === 'codex' && scope === 'tasks';
+    if (tasks && (scanBusy || verifyBusy || managed.active || managed.connecting)) {
+      throw Error(t('Finish the active operation first.', '请等待当前操作完成。'));
+    }
+    if (tasks && installed?.path === path && installationHealthy(installed)) {
+      const switchMode = await permission(t('Monitor all local Codex tasks?', '切换为监测所有本地 Codex 任务？'),
+        t('Keep your existing user hooks. Bgent will record task events locally across projects, stop folder checks and save the current checkpoint. Folder protections will be off.',
+          '沿用现有用户级连接，跨项目在本机记录任务事件。停止文件夹检查，保留检查点，并关闭文件夹相关拦截。'),
+        t('Switch to tasks', '切换到任务监测'));
+      if (!switchMode) return false;
+      transaction(db, () => useTaskMonitor(db));
+      managed.disconnect();
+      scanError = '';
+      return true;
+    }
+    if (!path || (operation === 'install' && !tasks && !readPolicy(db).root)) throw Error('Choose a project folder first.');
     if (operation === 'install' && installed && installed.path !== path) throw Error('Remove the previous Bgent hooks before changing installation scope.');
     const version = agent === 'codex' ? codexInfo().version : 'Claude Code project hooks';
     const events = operation === 'install' ? (agent === 'claude-code' ? CLAUDE_EVENTS : supportedEvents(version)) : installed.events;
-    if (!events.length) throw Error('No compatible Hook event profile was found for this Codex executable.');
+    if (!events.length) throw Error(t('Install or update Codex, then try again.', '请安装或更新 Codex 后重试。'));
     const identity = operation === 'install' ? randomUUID() : previousId;
     const script = app.isPackaged ? join(process.resourcesPath, 'core', 'hook.mjs') : join(folder, '../core/hook.mjs');
     const handler = operation === 'install'
       ? makeHandler(process.execPath, script, database, identity, gitBinary, true, process.platform, agent) : installed.handler;
     const confirmed = await permission(
-      operation === 'install' ? t('Install Bgent hooks?', '安装 Bgent Hooks？') : t('Remove Bgent hooks?', '移除 Bgent Hooks？'),
+      tasks ? t('Monitor local Codex tasks?', '开始监测本机 Codex 任务？') :
+        operation === 'install' ? t('Install Bgent hooks?', '安装 Bgent Hooks？') : t('Remove Bgent hooks?', '移除 Bgent Hooks？'),
+      (tasks ? t('Record local Codex task events across projects, even when the window is closed. Folder checks and blocking will stop. The current checkpoint is saved.\n\n',
+        '跨项目在本机记录 Codex 任务事件，关闭窗口后仍生效。停止文件夹检查和拦截，保留原检查点。\n\n') : '') +
       path + '\n\n' + t('Bgent backs up the existing file before merging changes.', '修改前会备份已有文件。'),
-      operation === 'install' ? t('Install hooks', '安装 Hooks') : t('Remove hooks', '移除 Hooks'));
+      tasks ? t('Connect Codex', '连接 Codex') : operation === 'install' ? t('Install hooks', '安装 Hooks') : t('Remove hooks', '移除 Hooks'));
     if (!confirmed) return false;
     // Preserve unsupported events and other hook handlers when changing the installed event profile.
     const oldEvents = installed?.events ?? [];
@@ -182,9 +214,15 @@ async function updateHooks(operation, scope, agent = 'codex') {
     transaction(db, () => {
       savePolicy(db, {[field]: operation === 'install' ? identity : ''});
       if (previousId) db.prepare('DELETE FROM kv WHERE key=?').run('hook-seen-' + previousId);
-      put(db, installationKey, operation === 'install' ? {path, handler, events, version, backup: result.backup} : null);
+      put(db, installationKey, operation === 'install' ? {path, handler, events, version, tasks, backup: result.backup} : null);
+      if (tasks) useTaskMonitor(db);
+      if (agent === 'codex') {
+        put(db, 'codex-tasks', []);
+        put(db, 'hook-usage', null);
+      }
       logEvent(db, {event: 'hooks', code: operation === 'install' ? 'installed' : 'removed', details: {agent, events: events.length}});
     });
+    if (tasks) { managed.disconnect(); scanError = ''; }
     return true;
   } finally {
     configBusy = false;
@@ -213,23 +251,44 @@ const commands = {
     }
     return true;
   },
-  workspace: async () => {
-    if (scanBusy || verifyBusy || managed.active || managed.connecting || configBusy) throw Error('Finish the active operation before changing workspace.');
-    const chosen = await chooser(t('Choose a Git workspace', '选择 Git 工作区'), ['openDirectory']);
-    if (!chosen) return false;
-    if (scanBusy || verifyBusy || managed.active || managed.connecting || configBusy) throw Error('Finish the active operation before changing workspace.');
-    const root = repoRoot(chosen);
-    if (!sameWorkspacePath(readPolicy(db).root, root)) {
-      managed.disconnect();
-      transaction(db, () => {
-        savePolicy(db, {root, allowed: [], forbidden: [], authorizeRepeat: false, authorizeScope: false, authorizeInterrupt: false,
-          authorizeTestIntegrity: false, authorizeRetryGuard: false});
-        for (const key of ['checkpoint', 'checkpoint-scope', 'check', 'verification', 'acceptance', 'hook-usage',
-          'task-progress', 'recovery', 'recovery-summary', 'test-exception']) put(db, key, null);
-        db.prepare('DELETE FROM kv WHERE key LIKE ?').run('hook-seen-%');
-        logEvent(db, {event: 'workspace', code: 'selected'});
-      });
-    }
+  workspace: async (action) => {
+    if (selecting || scanBusy || verifyBusy || managed.active || managed.connecting || configBusy) throw Error(t('Finish the active operation first.', '请等待当前操作完成。'));
+    selecting = true;
+    try {
+      const previous = readPolicy(db).root;
+      const saved = get(db, 'saved-folder');
+      if (action === 'resume' && saved && !previous) {
+        if (!existsSync(saved.root) || realpathSync.native(saved.root) !== saved.root) throw Error(t('Folder unavailable.', '原文件夹已移动或不可用。'));
+        const restored = restoreFolder(db);
+        managed.disconnect();
+        scanError = '';
+        return restored;
+      }
+      let root;
+      if (action === 'new' && !previous && !saved) {
+        root = mkdtempSync(join(app.getPath('documents'), 'Bgent-'));
+      } else if (action === 'start' && previous) {
+        root = previous;
+      } else {
+        root = await chooser(t('Choose project folder', '选择项目文件夹'), ['openDirectory']);
+      }
+      if (!root) return false;
+      const changed = !sameWorkspacePath(previous, root);
+      if (!changed && get(db, 'checkpoint')) return false;
+      if (changed && (saved || get(db, 'checkpoint')) && !await permission(t('Switch folders?', '切换文件夹？'),
+        t('This replaces the current checkpoint and recovery copy. Your project files stay in place.',
+          '切换会替换当前检查点和恢复副本，原项目文件保持不变。'), t('Switch', '切换'))) return false;
+      const started = await scan('select', {root, goal: t('Track file changes', '跟踪文件变化'),
+        criteria: t('Review the changed files and any new findings.', '检查变更文件和新增问题。')});
+      if (started && changed) managed.disconnect();
+      return Boolean(started);
+    } finally { selecting = false; }
+  },
+  openFolder: async () => {
+    const root = readPolicy(db).root;
+    if (!root || !lstatSync(root).isDirectory()) throw Error(t('Folder unavailable.', '文件夹不可用。'));
+    const error = await shell.openPath(root);
+    if (error) throw Error(error);
     return true;
   },
   checkpoint: (data) => scan('checkpoint', {...data, root: readPolicy(db).root}),
@@ -327,8 +386,8 @@ const commands = {
   claudeRemove: () => updateHooks('remove', 'project', 'claude-code'),
   hookProbe: async () => {
     const info = codexInfo();
-    const root = readPolicy(db).root;
     const installation = get(db, 'installation');
+    const root = installation?.tasks ? homedir() : readPolicy(db).root;
     if (!info.version || !root || !installation) throw Error('Install hooks for the current workspace first.');
     const rpc = new AppServer(info.path, {cwd: root});
     try {
@@ -354,6 +413,7 @@ const commands = {
   },
   resourceStop: () => { resource = {pid: null, memory: null, at: null, error: ''}; return true; },
   connect: async () => {
+    if (selecting || configBusy) throw Error('Finish the current setup first.');
     const {path, version} = codexInfo();
     if (!path || !version) throw Error('No Codex CLI executable was detected.');
     await managed.connect(path, readPolicy(db).root || undefined);
@@ -361,7 +421,10 @@ const commands = {
   },
   disconnect: () => { if (managed.active) throw Error('Interrupt the current turn before disconnecting.'); managed.disconnect(); return true; },
   quota: () => managed.refreshQuota(),
-  run: (input) => managed.run(input),
+  run: (input) => {
+    if (selecting || configBusy) throw Error('Finish the current setup first.');
+    return managed.run(input);
+  },
   steer: (data) => managed.steer(data),
   interrupt: () => managed.interrupt(),
   approve: ({id, accept}) => {
@@ -437,10 +500,10 @@ function start() {
         alertSeen = alert;
         if (policy.mode !== 'observe') nativeAlert('guard');
       }
-      const stop = db.prepare("SELECT MAX(id) AS id FROM events WHERE source='hook' AND event='Stop'").get().id;
-      if (!scanBusy && !verifyBusy && get(db, 'checkpoint') && (get(db, 'watch') || stop > stopSeen) && Date.now() - lastScan > 20_000) {
+      const stop = db.prepare("SELECT MAX(id) AS id FROM events WHERE source='hook' AND event='Stop' AND json_extract(details,'$.passive') IS NULL").get().id;
+      if (!configBusy && !selecting && !scanBusy && !verifyBusy && get(db, 'checkpoint') && (get(db, 'watch') || stop > stopSeen) && Date.now() - lastScan > 20_000) {
         stopSeen = stop ?? stopSeen;
-        void scan('scan').catch(() => logEvent(db, {event: 'workspace-scan', code: 'scan-error'}));
+        void scan('scan', {background: lastScan > 0}).catch(() => logEvent(db, {event: 'workspace-scan', code: 'scan-error'}));
       }
     } catch {}
   }, 3000);
