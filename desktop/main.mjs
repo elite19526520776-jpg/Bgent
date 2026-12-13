@@ -14,7 +14,7 @@ import { generateRules, renderRules } from '../core/rules.mjs';
 import { get, logEvent, openStore, put, readPolicy, restoreFolder, savePolicy, snapshot, transaction, useTaskMonitor } from '../core/store.mjs';
 import { LogReader } from '../core/log-reader.mjs';
 import { codexResources } from '../core/resources.mjs';
-import { buildCheckpointBrief, buildEfficiencyReport, taskEvidence } from '../core/report.mjs';
+import { buildCheckpointBrief, buildEfficiencyReport, codexUsage, taskEvidence } from '../core/report.mjs';
 import { grantTestException } from '../core/patch-guard.mjs';
 import { CLAUDE_EVENTS, identityField } from '../core/agents.mjs';
 
@@ -149,6 +149,18 @@ async function permission(message, detail, confirmLabel) {
   return result.response === 1;
 }
 
+let usageCache;
+function dashboardUsage(tasks) {
+  const now = new Date();
+  // Tool events do not change token totals. Rebuild after relevant receipts,
+  // retention trimming, a change in the visible turns or local midnight.
+  const {oldest, latest} = db.prepare("SELECT (SELECT MIN(id) FROM events) oldest, " +
+    "(SELECT MAX(id) FROM events WHERE source='hook' AND event IN ('PostModelRequest','Stop','Interrupt')) latest").get();
+  const key = JSON.stringify([now.toDateString(), now.getTimezoneOffset(), oldest, latest, tasks.map(task => task.id).sort()]);
+  if (usageCache?.key !== key) usageCache = {key, data: codexUsage(db, tasks, now.getTime())};
+  return usageCache.data;
+}
+
 function currentState() {
   const state = snapshot(db);
   const installed = get(db, 'installation');
@@ -157,7 +169,9 @@ function currentState() {
   const healthy = !otherProject && installationHealthy(installed);
   const claudeHealthy = installationHealthy(get(db, 'claude-installation'));
   const userHooks = installed?.path === join(codeHome, 'hooks.json');
-  return {...state, scanError, otherProject, userHooks, version: app.getVersion(), platform: process.platform, locale: app.getLocale(), cli: codexInfo(), healthy,
+  if (!installed?.tasks) usageCache = undefined;
+  return {...state, codexUsage: installed?.tasks ? dashboardUsage(state.tasks) : undefined,
+    scanError, otherProject, userHooks, version: app.getVersion(), platform: process.platform, locale: app.getLocale(), cli: codexInfo(), healthy,
     listener: healthy ? state.listener : null, managed: managed.state(),
     claudeHealthy, claudeListener: claudeHealthy ? state.claudeListener : null,
     evidence: taskEvidence(db), log: {path: logReader.path, counts: logReader.counts, error: logReader.error}, resource, busy: scanBusy || verifyBusy,
@@ -500,8 +514,9 @@ function start() {
         alertSeen = alert;
         if (policy.mode !== 'observe') nativeAlert('guard');
       }
+      if (!policy.root || configBusy || selecting || scanBusy || verifyBusy || Date.now() - lastScan <= 20_000) return;
       const stop = db.prepare("SELECT MAX(id) AS id FROM events WHERE source='hook' AND event='Stop' AND json_extract(details,'$.passive') IS NULL").get().id;
-      if (!configBusy && !selecting && !scanBusy && !verifyBusy && get(db, 'checkpoint') && (get(db, 'watch') || stop > stopSeen) && Date.now() - lastScan > 20_000) {
+      if ((get(db, 'watch') || stop > stopSeen) && get(db, 'task-progress')) {
         stopSeen = stop ?? stopSeen;
         void scan('scan', {background: lastScan > 0}).catch(() => logEvent(db, {event: 'workspace-scan', code: 'scan-error'}));
       }

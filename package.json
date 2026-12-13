@@ -1,6 +1,6 @@
 {
   "name": "bgent",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "description": "Budget Guard Agent — local supervision for Codex",
   "author": "Bgent contributors",
   "license": "MIT",

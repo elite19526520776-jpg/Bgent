@@ -1,4 +1,4 @@
-import { get } from './store.mjs';
+import { digest, get, taskId } from './store.mjs';
 
 const metrics = ['total', 'input', 'cached', 'output', 'reasoning'];
 const blockingFindings = new Set(['scope', 'possible-secret', 'test-file-removed', 'test-disabled',
@@ -18,6 +18,53 @@ function summarizeUsage(rows) {
     }
   }
   return {...totals, records: rows.length, measured, unreported: rows.length - measured, fieldsObserved};
+}
+
+function reportedUsage(rows) {
+  const totals = summarizeUsage(rows);
+  // Input already includes cached tokens. Subtract only within a single receipt.
+  let uncached = null;
+  let paired = 0;
+  for (const row of rows) {
+    if (Number.isSafeInteger(row?.input) && Number.isSafeInteger(row?.cached) &&
+        row.cached >= 0 && row.input >= row.cached) {
+      uncached = (uncached ?? 0) + row.input - row.cached;
+      paired++;
+    }
+  }
+  return {...totals, uncached, paired};
+}
+
+// Reuse the retained audit trail so existing installations also get the breakdown.
+export function codexUsage(db, tasks, now = Date.now()) {
+  const start = new Date(now);
+  start.setHours(0, 0, 0, 0);
+  const today = [];
+  const since = Math.min(start.getTime(), ...tasks.map(task => task.firstSeen ?? 0));
+  const grouped = new Map(tasks.map(task => [task.id, []]));
+  const managed = new Set(get(db, 'managed-threads', []).map(thread => digest(thread.id)));
+  const ids = new Map();
+  const ended = new Map();
+  const receipts = db.prepare("SELECT at,session,turn,event,details FROM events WHERE source='hook' " +
+    "AND event IN ('PostModelRequest','Stop','Interrupt') AND at BETWEEN ? AND ? ORDER BY id");
+  for (const row of receipts.iterate(since, now)) {
+    const details = JSON.parse(row.details);
+    if (details.agent !== 'codex' || details.managed || managed.has(row.session)) continue;
+    if (row.event === 'PostModelRequest' && row.at >= start.getTime()) today.push(details.usage);
+    if (!row.turn) continue;
+    const key = row.session + ':' + row.turn;
+    if (!ids.has(key)) ids.set(key, taskId(row.session, row.turn));
+    const id = ids.get(key);
+    if (!grouped.has(id)) continue;
+    if (row.event === 'PostModelRequest') grouped.get(id).push(details.usage);
+    else if (!ended.has(id)) ended.set(id, {event: row.event, at: row.at});
+  }
+  return {
+    today: reportedUsage(today),
+    turns: Object.fromEntries(tasks.map(task => [task.id, {
+      usage: reportedUsage(grouped.get(task.id)), end: ended.get(task.id) ?? null,
+    }])),
+  };
 }
 
 export function taskEvidence(db) {

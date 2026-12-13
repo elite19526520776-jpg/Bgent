@@ -16,6 +16,10 @@ export function digest(value) {
   return createHash('sha256').update(value).digest('hex');
 }
 
+export function taskId(session, turn) {
+  return digest(session + ':' + turn).slice(0, 16);
+}
+
 export function openStore(file, { existing = false } = {}) {
   if (!existing) mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(file);

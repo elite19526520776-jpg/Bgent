@@ -8,7 +8,7 @@ Bgent is a local-first desktop supervisor for AI coding agents. It uses official
 
 1. Install Bgent and click **Start monitoring Codex** in **Overview**. Confirm the addition to your Codex user settings. No project selection or Git setup is required.
 2. Review and trust Bgent in Codex Desktop **Settings → Hooks** or CLI `/hooks`. Start a local task in any project.
-3. Check **Recent Codex tasks** for tool activity, repeated operations, failures and reported token usage. An empty list means no task turn has been received yet.
+3. Check **Codex usage today** and **Recent Codex tasks**. Select a task number for the token breakdown, or filter for repeated operations and failures. The first task appears after Bgent receives a turn event.
 
 Task monitoring alone observes activity without reading files or blocking tools. **Workspace** adds optional file checks and scoped protection. Existing folder-only connections stay restricted until you explicitly switch. See [setup, coverage and advanced controls](docs/usage.md).
 

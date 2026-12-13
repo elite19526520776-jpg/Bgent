@@ -13,6 +13,10 @@ export type Activity = {
   details: Record<string, unknown>;
 };
 export type Usage = {total: number | null; input: number | null; cached: number | null; output: number | null; reasoning: number | null};
+export type ReceiptUsage = Usage & {
+  records: number; measured: number; uncached: number | null; paired: number;
+  fieldsObserved: Record<keyof Usage, number>;
+};
 export type Quota = {pool: string; poolId: string; kind: string; used: number; minutes: number | null; reset: number | null;
   observedAt: number; forecast: {percentPerHour: number; minutesToReserve: number | null; observations: number} | null};
 export type Approval = {id: number | string; method: string; command: string; cwd: string; reason: string; acceptable: boolean};
@@ -23,6 +27,9 @@ export type State = {
   install: {path: string; backup: string | null; version: string; events: string[]; tasks: boolean} | null;
   tasks: {id: string; at: number; event: string; tool?: string; status?: string; tools: number;
     repeats: number; failures: number; requests: number; tokens: number | null; missingUsage: number}[];
+  codexUsage?: {today: ReceiptUsage; turns: Record<string, {
+    usage: ReceiptUsage; end: {event: 'Stop' | 'Interrupt'; at: number} | null;
+  }>};
   claudeInstall: {path: string; backup: string | null; events: string[]} | null;
   claudeHealthy: boolean; claudeListener: {at: number; event: string} | null;
   watch: boolean; scanError: string; otherProject: boolean; userHooks: boolean; savedFolder: string;

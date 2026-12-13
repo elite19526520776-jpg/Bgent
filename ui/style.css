@@ -65,6 +65,21 @@ main { min-width: 0; }
 .folder-status { margin-bottom: 16px; }
 .task-list { margin-top: 16px; }
 .task-list .table-scroll { max-height: 320px; }
+.task-list thead th { position: sticky; top: 0; background: var(--white); }
+.task-toggle { background: transparent; color: var(--primary); white-space: nowrap; padding: 2px; font-weight: 650; }
+.task-toggle:hover { text-decoration: underline; }
+.selected-task, .task-detail { background: #eef0fa; }
+.task-detail td { padding: 14px 16px; }
+.task-list .flagged { color: #923d20; font-weight: 700; }
+.token-breakdown { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin: 12px 0; }
+.token-breakdown dt { font-size: 12px; opacity: .9; }
+.token-breakdown dd { margin: 5px 0 0; font-size: clamp(16px, 1.8vw, 25px); font-weight: 680; font-variant-numeric: tabular-nums; }
+.task-detail dd { font-size: 16px; }
+.signal .daily-title { font-size: 23px; margin-top: 16px; }
+.signal .coverage { max-width: none; margin-top: 0; }
+@media (max-width: 1040px) {
+  .token-breakdown { grid-template-columns: repeat(2, minmax(0,1fr)); }
+}
 .welcome .actions span { font-size: 13px; color: #dddefa; }
 .folder-status h2 { overflow-wrap: anywhere; }
 .folder-status .note { overflow-wrap: anywhere; }

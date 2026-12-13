@@ -63,12 +63,13 @@ async function run() {
     const discovery = await evaluate('window.bgent.invoke("hookProbe")');
     assert.equal(discovery.result?.found, true, JSON.stringify(discovery));
     const config = JSON.parse(readFileSync(installed.install.path, 'utf8'));
-    for (const event of ['UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'PostModelRequest', 'Stop']) {
+    for (const event of ['UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop', 'PostModelRequest']) {
       const handler = config.hooks[event][0].hooks[0];
       const win = process.platform === 'win32';
       const command = win ? ['-NoProfile', '-NonInteractive', '-Command', handler.commandWindows] : ['-c', handler.command];
       const input = JSON.stringify({session_id: 'fixture', turn_id: 'a', cwd: existing, hook_event_name: event,
-        tool_name: 'Bash', tool_use_id: 'tool', tool_input: {command: 'echo hello'}, token_usage: {total_tokens: 23}});
+        tool_name: 'Bash', tool_use_id: 'tool', tool_input: {command: 'echo hello'},
+        token_usage: {total_tokens: 23, input_tokens: 19, cached_input_tokens: 11, output_tokens: 4}});
       const execution = spawnSync(win ? 'powershell.exe' : '/bin/sh', command, {input, timeout: 12000, encoding: 'utf8', windowsHide: true});
       assert.equal(execution.status, 0, execution.stderr);
       assert.deepEqual(JSON.parse(execution.stdout), {});
@@ -80,7 +81,15 @@ async function run() {
     assert.equal(tracked.tasks[0].tools, 1);
     assert.equal(tracked.checkpoint, null);
     await until(() => evaluate('document.querySelector(".task-list tbody")?.innerText.includes("23")'));
+    assert.equal(tracked.codexUsage.today.uncached, 8);
+    assert.equal(tracked.codexUsage.today.total, 23);
+    await evaluate('document.querySelector(".task-toggle").click()');
+    await until(() => visible('没有上报总用量的请求'));
+    assert.deepEqual(await evaluate('[...document.querySelectorAll(".task-detail dd")].map(e => e.innerText)'), ['23','11','8','4']);
     await screenshot('tasks');
+    await evaluate('document.querySelector(".task-list input").click()');
+    await until(() => visible('最近任务中没有重复或失败记录'));
+    await evaluate('document.querySelector(".task-list input").click()');
     const removed = await evaluate('window.bgent.invoke("hookRemove")');
     assert.equal(removed.result, true);
     assert.equal((await status()).install, null);

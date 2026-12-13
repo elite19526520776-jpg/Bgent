@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState } from 'react';
+import { Fragment, useCallback, useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
-import type { Act, Language, Mode, Policy, State, Translate, Usage } from './state';
+import type { Act, Language, Mode, Policy, ReceiptUsage, State, Translate, Usage } from './state';
 import { codeLabel, Icon, Mark, nameOf, Stream, when } from './visuals';
 import './style.css';
 
@@ -52,6 +52,57 @@ function ActivityTable({state, t, locale, act, compact = false}: Pick<Props, 'st
   </>;
 }
 
+function TokenBreakdown({usage, t, locale}: Pick<Props, 't' | 'locale'> & {usage: ReceiptUsage}) {
+  const items = [
+    [t('Reported tokens', '已上报 Token'), usage.total, usage.measured],
+    [t('Cached input', '缓存输入'), usage.cached, usage.fieldsObserved.cached],
+    [t('Uncached input', '未缓存输入'), usage.uncached, usage.paired],
+    [t('Output', '输出'), usage.output, usage.fieldsObserved.output],
+  ] as const;
+  return <dl className="token-breakdown">{items.map(([label, value, fields]) =>
+    <div key={label}><dt>{label}{fields > 0 && fields < usage.records && <small> · {t('Partial', '部分上报')}</small>}</dt>
+      <dd>{number(value, locale)}</dd></div>)}</dl>;
+}
+
+function RecentTasks({state, t, locale}: Pick<Props, 'state' | 't' | 'locale'>) {
+  const [selected, setSelected] = useState('');
+  const [issues, setIssues] = useState(false);
+  const updated = (task: State['tasks'][number]) => state.codexUsage?.turns[task.id]?.end?.at ?? task.at;
+  const rows = state.tasks.filter(item => !issues || item.failures || item.repeats).sort((a, b) => updated(b) - updated(a));
+  return <Panel className="task-list" title={t('Recent Codex tasks', '最近的 Codex 任务')}
+    extra={<label className="check-label"><input type="checkbox" checked={issues} onChange={e => setIssues(e.target.checked)}/>
+      {t('Only repeats or failures', '只看重复或失败')}</label>}>
+    {!rows.length ? <Empty>{issues ? t('No repeats or failures in recent tasks.', '最近任务中没有重复或失败记录。') :
+      t('Waiting for Codex to report a task.', '等待 Codex 上报任务。')}</Empty> :
+      <div className="table-scroll"><table><thead><tr>
+        {[t('Task', '任务'), t('Status', '状态'), t('Tools', '工具调用'), t('Repeats', '重复'), t('Failures', '失败'), 'Token', t('Updated', '更新时间')].map(label => <th key={label}>{label}</th>)}
+      </tr></thead><tbody>{rows.map(task => {
+        const item = state.codexUsage?.turns[task.id];
+        const expanded = selected === task.id;
+        return <Fragment key={task.id}><tr className={expanded ? 'selected-task' : ''}>
+          <td><button className="task-toggle mono" aria-expanded={expanded} onClick={() => setSelected(expanded ? '' : task.id)}>
+            {expanded ? '−' : '+'} #{task.id.slice(0, 6)}</button></td>
+          <td>{codeLabel(item?.end?.event ?? task.event, t)}
+            {!item?.end && task.tool && <small>{task.tool}</small>}
+            {!item?.end && task.status && <small>{codeLabel(task.status, t)}</small>}</td>
+          <td>{task.tools}</td><td className={task.repeats ? 'flagged' : ''}>{task.repeats}</td>
+          <td className={task.failures ? 'flagged' : ''}>{task.failures}</td>
+          <td>{number(task.tokens, locale)}{task.missingUsage > 0 && task.tokens != null && <small>{t('Partial', '部分上报')}</small>}</td>
+          <td>{when(updated(task), locale)}</td>
+        </tr>
+        {expanded && <tr className="task-detail"><td colSpan={7}>
+          <strong>{t('Model requests', '模型请求')} · {task.requests}</strong>
+          {item && item.usage.records === task.requests && item.usage.total === task.tokens ?
+            <TokenBreakdown usage={item.usage} t={t} locale={locale}/> :
+            <p>{t('The retained events do not cover this entire task.', '留存事件不足以还原本轮完整用量。')}</p>}
+          <small>{t('Requests without a reported total', '没有上报总用量的请求')} · {task.missingUsage}</small>
+        </td></tr>}</Fragment>;
+      })}</tbody></table></div>}
+    <p className="fine">{t('Select a task for token details. A stopped turn still needs review. Missing usage appears as —.',
+      '点击任务编号查看用量明细。轮次结束不代表验收通过。未上报的用量显示为 —。')}</p>
+  </Panel>;
+}
+
 function Overview({state, t, locale, go, act, busy}: Props & {go: (view: View) => void}) {
   const blocked = busy || state.busy || state.managed.active || state.managed.connecting;
   const {checkpoint, check, policy} = state;
@@ -79,6 +130,7 @@ function Overview({state, t, locale, go, act, busy}: Props & {go: (view: View) =
   const live = state.listener && Date.now() - state.listener.at < 20 * 60_000;
   const folderOnly = state.install && !state.install.tasks;
   const switchable = state.userHooks && state.healthy && (folderOnly || policy.root);
+  const today = state.codexUsage?.today;
   return <>
     {checkpoint && !state.install && <Panel title={nameOf(policy.root)} className="folder-status" extra={<Pill tone={policy.paused || !state.watch || state.scanError ? 'caution' : 'positive'}>
       {state.scanError ? t('Check failed', '检查失败') : policy.paused ? t('Paused', '已暂停') : state.watch ? t('Watching files', '正在检查文件') : t('Manual checks', '手动检查')}</Pill>}>
@@ -104,7 +156,13 @@ function Overview({state, t, locale, go, act, busy}: Props & {go: (view: View) =
         <span className={'signal-state ' + (live && !policy.paused ? 'is-live' : '')}><i/>{policy.paused ? t('Paused', '已暂停') :
           live ? t('Receiving events', '近期收到事件') : state.listener ? t('No recent events', '近期暂无操作') :
             state.install ? (state.healthy ? t('Awaiting first event', '等待首个事件') : t('Check connection', '需要检查连接')) : t('Not connected', '未连接')}</span></div>
-      <h2>{folderOnly && state.healthy ? t('Monitoring one project', '当前仅监测一个项目') :
+      {today && today.records > 0 ? <>
+        <h2 className="daily-title">{t('Codex usage today', '今日 Codex 用量')}</h2>
+        <TokenBreakdown usage={today} t={t} locale={locale}/>
+        <p className="coverage">{t('Requests with totals', '已上报总用量的请求')} · {today.measured} / {today.records}
+          {t(' · Retained local events only. Subscription quota is separate.', ' · 仅统计本机留存的事件，订阅剩余额度请单独查看。')}</p>
+        {!state.healthy && <p>{t('Connection changed. Check Connections to resume monitoring.', '连接配置已变化，请在接入管理中检查。')}</p>}
+      </> : <><h2>{folderOnly && state.healthy ? t('Monitoring one project', '当前仅监测一个项目') :
         state.listener ? t('Codex task activity', 'Codex 任务动态') : state.healthy ? t('Waiting for Codex', '等待 Codex 任务') : t('Connect Codex', '连接 Codex')}</h2>
       <p>{folderOnly && state.healthy ? (state.userHooks ?
           t('Your previous connection filters out other projects. Switch to follow all local tasks and stop file checks.', '旧设置会过滤其他项目的任务。切换后将直接监测所有本地 Codex 任务，停止文件扫描，保留原检查点。') :
@@ -114,26 +172,13 @@ function Overview({state, t, locale, go, act, busy}: Props & {go: (view: View) =
         state.install && !state.healthy ? t('The configuration changed. Check Connections.', '连接配置已变化，请在接入管理中检查。') :
         state.install ? t('Start a local task. If no events arrive, review Bgent in Codex Settings → Hooks or CLI /hooks.', '在任意本地项目发起任务即可。如果没有收到事件，请在 Codex 的“设置 → Hooks”或命令行 /hooks 中审核 Bgent。') :
         state.cli.version ? t('Monitor task events from local Codex sessions across projects.', '直接查看本机不同项目的 Codex 任务动态。') :
-        t('Codex was not detected. Local file checks work on their own.', '未检测到 Codex，文件检查仍可独立使用。')}</p>
+        t('Codex was not detected. Local file checks work on their own.', '未检测到 Codex，文件检查仍可独立使用。')}</p></>}
       <div className="signal-bottom"><Stream events={state.events} t={t}/>
         {switchable && <button className="signal-button" disabled={blocked} onClick={() => void act('hookInstall', 'tasks')}>{t('Switch to task monitoring only', '仅监测 Codex 任务')}</button>}
         {!state.install && state.cli.version && <button className="signal-button" disabled={blocked} onClick={() => void act('hookInstall', 'tasks')}>{t('Start monitoring Codex', '开始监测 Codex')}</button>}
         <button className="signal-button" onClick={() => go('connections')}>{t('Connections', '接入管理')} <Icon name="arrow" size={16}/></button></div>
     </section>
-    {state.install?.tasks && <Panel className="task-list" title={t('Recent Codex tasks', '最近的 Codex 任务')}>
-      {state.tasks.length === 0 ? <Empty>{t('Waiting for Codex to report a task.', '等待 Codex 上报任务。')}</Empty> :
-        <div className="table-scroll"><table><thead><tr>
-          {[t('Task', '任务'), t('Last event', '最后动态'), t('Tools', '工具调用'), t('Repeats', '重复'), t('Failures', '失败'), 'Token', t('Updated', '更新时间')].map(label => <th key={label}>{label}</th>)}
-        </tr></thead><tbody>{state.tasks.map(task => <tr key={task.id}>
-          <td className="mono">#{task.id.slice(0, 6)}</td>
-          <td>{codeLabel(task.event, t)}{task.tool && <small>{task.tool}</small>}{task.status && <small>{codeLabel(task.status, t)}</small>}</td>
-          <td>{task.tools}</td><td>{task.repeats}</td><td>{task.failures}</td>
-          <td>{number(task.tokens, locale)}{task.missingUsage > 0 && task.tokens != null && <small>{t('Partial', '部分上报')}</small>}</td>
-          <td>{when(task.at, locale)}</td>
-        </tr>)}</tbody></table></div>}
-      <p className="fine">{t('Each row is one reported turn. A stop marks the end of a turn. Missing usage is shown as —.',
-        '每行代表一轮任务。轮次结束不代表验收通过。未上报的用量显示为 —。')}</p>
-    </Panel>}
+    {state.install?.tasks && <RecentTasks state={state} t={t} locale={locale}/>}
     <div className="metrics">
       <div><span>{t('Retained hook events', '已留存 Hook 事件')}</span><strong>{number(hookCount, locale)}</strong></div>
       <div><span>{t('Audited denials', '已审计的拦截')}</span><strong>{number(blockCount, locale)}</strong></div>

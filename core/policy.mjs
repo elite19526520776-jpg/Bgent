@@ -3,7 +3,7 @@ import { comparePaths, editPaths, errorFingerprint, failedTestDigest, operation,
 import { inspectTestPatch, useTestException } from './patch-guard.mjs';
 import { absoluteFile, inside, physicalPath } from './git.mjs';
 import { identityField, normalizeHook } from './agents.mjs';
-import { digest, get, logEvent, put, readPolicy, transaction } from './store.mjs';
+import { digest, get, logEvent, put, readPolicy, taskId, transaction } from './store.mjs';
 
 export const HOOK_EVENTS = ['SessionStart', 'SessionEnd', 'UserPromptSubmit', 'PreModelRequest',
   'PostModelRequest', 'PreToolUse', 'PostToolUse', 'PreCompact', 'PostCompact', 'SubagentStart',
@@ -88,10 +88,18 @@ export function tokenCounts(data) {
 function recordTurn(db, context, summary, result, repeat) {
   const {event, session, turn} = context;
   if (!turn) return;
-  const id = digest(session + ':' + turn).slice(0, 16);
+  const id = taskId(session, turn);
   const tasks = get(db, 'codex-tasks', []);
-  const task = tasks.find(item => item.id === id) ?? {
-    id, tools: 0, failures: 0, repeats: 0, requests: 0, tokens: null, missingUsage: 0,
+  const previous = tasks.find(item => item.id === id);
+  // Older summaries can have their terminal event overwritten by a late receipt.
+  if (!previous?.firstSeen) {
+    const end = db.prepare("SELECT event,at FROM events WHERE session=? AND turn=? AND source='hook' " +
+      "AND event IN ('Stop','Interrupt') ORDER BY id LIMIT 1").get(session, turn);
+    if (end && !previous) return; // Never resurrect an evicted turn with partial counters.
+    if (end) Object.assign(previous, end, {tool: undefined, status: undefined});
+  }
+  const task = previous ?? {
+    id, firstSeen: Date.now(), tools: 0, failures: 0, repeats: 0, requests: 0, tokens: null, missingUsage: 0,
   };
   if (event === 'PreToolUse') task.tools++;
   if (event === 'PostToolUse' && result?.code > 0) task.failures++;
@@ -101,6 +109,11 @@ function recordTurn(db, context, summary, result, repeat) {
     if (summary.status === 'failed') task.failures++;
     if (summary.usage?.total == null) task.missingUsage++;
     else task.tokens = (task.tokens ?? 0) + summary.usage.total;
+  }
+  // A model or tool receipt can arrive after its turn has already stopped.
+  if (task.event === 'Stop' || task.event === 'Interrupt') {
+    put(db, 'codex-tasks', tasks);
+    return;
   }
   task.at = Date.now();
   task.event = event;
@@ -168,6 +181,7 @@ export function processHook(db, payload, installId = '', agent = 'codex') {
     if (installId && current[identityField(agent)] !== installId) return {};
     if (current.root !== policy.root) return {};
     const managed = agent === 'codex' && installId && get(db, 'managed-threads', []).some((item) => item.id === value.session_id);
+    if (managed) summary.managed = true;
     if (current.paused) return {};
     if (installId && !managed) put(db, 'hook-seen-' + installId, {at: Date.now(), event, agent});
     if (modelUsage) put(db, 'hook-usage', {usage: modelUsage, at: Date.now()});
