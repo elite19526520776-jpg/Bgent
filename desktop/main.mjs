@@ -14,7 +14,8 @@ import { generateRules, renderRules } from '../core/rules.mjs';
 import { get, logEvent, openStore, put, readPolicy, restoreFolder, savePolicy, snapshot, transaction, useTaskMonitor } from '../core/store.mjs';
 import { LogReader } from '../core/log-reader.mjs';
 import { codexResources } from '../core/resources.mjs';
-import { buildCheckpointBrief, buildEfficiencyReport, codexUsage, taskEvidence } from '../core/report.mjs';
+import { buildCheckpointBrief, buildEfficiencyReport, codexUsage, pricingModel, taskEvidence } from '../core/report.mjs';
+import { pricingModels, pricingSource } from '../core/pricing.mjs';
 import { grantTestException } from '../core/patch-guard.mjs';
 import { CLAUDE_EVENTS, identityField } from '../core/agents.mjs';
 
@@ -156,7 +157,7 @@ function dashboardUsage(tasks) {
   // retention trimming, a change in the visible turns or local midnight.
   const {oldest, latest} = db.prepare("SELECT (SELECT MIN(id) FROM events) oldest, " +
     "(SELECT MAX(id) FROM events WHERE source='hook' AND event IN ('PostModelRequest','Stop','Interrupt')) latest").get();
-  const key = JSON.stringify([now.toDateString(), now.getTimezoneOffset(), oldest, latest, tasks.map(task => task.id).sort()]);
+  const key = JSON.stringify([now.toDateString(), now.getTimezoneOffset(), oldest, latest, pricingModel(db), tasks.map(task => task.id).sort()]);
   if (usageCache?.key !== key) usageCache = {key, data: codexUsage(db, tasks, now.getTime())};
   return usageCache.data;
 }
@@ -249,6 +250,12 @@ const preferenceKeys = new Set(['mode', 'paused', 'authorizeRepeat', 'authorizeR
 
 const commands = {
   status: currentState,
+  pricingModel: model => {
+    if (model !== '' && !pricingModels.includes(model)) throw Error(t('Unsupported pricing model.', '暂不支持该模型的换算。'));
+    put(db, 'pricing-model', model);
+    return true;
+  },
+  openPricing: () => shell.openExternal(pricingSource),
   policy: (patch) => {
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw Error('Invalid settings.');
     const clean = {};

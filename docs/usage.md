@@ -66,6 +66,16 @@ Only consecutive attempts within 20 minutes in the same session, agent, turn, wo
 
 Enable **Keep a local recovery copy** before taking a checkpoint if you need the captured bytes. Bgent caps the data at 8 MiB, omits links and common credential files, and counts omitted entries from the scan. Files skipped by the folder filters are outside this count. **Export recovery copy** creates a fresh subdirectory with captured files and a SHA-256 manifest. The original workspace and any changes made since capture stay in place. A new checkpoint replaces the preceding local recovery copy.
 
+## API equivalent in USD
+
+**Overview → Codex usage today** and expanded tasks display the estimated cost of sending the reported text tokens through the OpenAI API. **Calculation details** shows the three cost components, model and context tiers, request counts and unit rates. Bgent uses a local snapshot of [OpenAI Standard API pricing](https://developers.openai.com/api/docs/pricing) checked on 2026-12-13. No API key, network lookup or model call is required. The pricing link opens the official website in your browser.
+
+For each request Bgent subtracts cached input from total input, multiplies each of uncached input, cached input and output by its own per-million price, then divides the sum by one million. Reported output already includes reasoning. For [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra), those prices are $8, $0.40 and $40. Above 272,000 input tokens including cache hits, the full request uses $16, $0.80 and $60. A day or turn with several short requests stays at short-context prices. Bgent adds costs before rounding for display.
+
+Bgent uses the supported public model ID from each Codex request. Older records and receipts with no model use **gpt-6.3-astra** by default. The model selector changes this assumption across all missing-model records. Choose **Exclude** to count only supported reported models. This setting persists locally and leaves Codex settings unchanged. Unsupported model IDs are stored as an unsupported marker. Requests with unknown rates, missing input, cached input or output, or inconsistent counts are omitted from the estimate. A dash means no requests could be priced. Check the coverage before comparing totals.
+
+The estimate uses the bundled rates even for historical events. It excludes tool charges, explicit cache writes, nonstandard service tiers, regional pricing, discounts and taxes. It cannot determine subscription charges, remaining quota or savings. The JSON report's `apiCostEstimate.hook` uses the report's retained hook interval, which can differ from today's task view. Managed turn totals are never added to that estimate.
+
 ## Budget and reporting
 
 Official account windows can include use from other sessions or devices. A token count belongs to the receipt or managed turn that reported it. Quota estimates use accepted samples from the same active window. Estimates appear only with sufficient evidence and inform review. Measured windows and configured budgets govern hard actions. Quota estimates have no role in a denial.

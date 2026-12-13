@@ -14,6 +14,11 @@ export type Activity = {
 };
 export type Usage = {total: number | null; input: number | null; cached: number | null; output: number | null; reasoning: number | null};
 export type ReceiptUsage = Usage & {
+  apiCost: {
+    usd: number | null; uncachedUsd: number | null; cachedUsd: number | null; outputUsd: number | null;
+    priced: number; assumed: number; unsupported: number; incomplete: number; noModel: number;
+    groups: {model: string; long: boolean; inputRate: number; cacheRate: number; outputRate: number; requests: number; usd: number}[];
+  };
   records: number; measured: number; uncached: number | null; paired: number;
   fieldsObserved: Record<keyof Usage, number>;
 };
@@ -27,7 +32,7 @@ export type State = {
   install: {path: string; backup: string | null; version: string; events: string[]; tasks: boolean} | null;
   tasks: {id: string; at: number; event: string; tool?: string; status?: string; tools: number;
     repeats: number; failures: number; requests: number; tokens: number | null; missingUsage: number}[];
-  codexUsage?: {today: ReceiptUsage; turns: Record<string, {
+  codexUsage?: {pricing: {fallback: string; models: string[]; date: string}; today: ReceiptUsage; turns: Record<string, {
     usage: ReceiptUsage; end: {event: 'Stop' | 'Interrupt'; at: number} | null;
   }>};
   claudeInstall: {path: string; backup: string | null; events: string[]} | null;

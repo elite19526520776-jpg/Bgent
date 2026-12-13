@@ -83,6 +83,21 @@ async function run() {
     await until(() => evaluate('document.querySelector(".task-list tbody")?.innerText.includes("23")'));
     assert.equal(tracked.codexUsage.today.uncached, 8);
     assert.equal(tracked.codexUsage.today.total, 23);
+    assert.equal(tracked.codexUsage.today.apiCost.usd, 0.0002284);
+    await until(() => visible('$0.0002284'));
+    const setModel = id => evaluate(`(() => {
+      const select = document.querySelector('.signal .cost-line select');
+      select.value = ${JSON.stringify(id)};
+      select.dispatchEvent(new Event('change', {bubbles: true}));
+    })()`);
+    await setModel('');
+    await until(() => visible('未全部计价'));
+    assert.equal((await status()).codexUsage.today.apiCost.usd, null);
+    await setModel('gpt-6.2-sol');
+    await until(() => visible('$0.0000571'));
+    assert.equal((await status()).codexUsage.today.apiCost.assumed, 1);
+    await evaluate('document.querySelector(".api-estimate summary").click()');
+    await until(() => visible('每百万 Token 美元单价'));
     await evaluate('document.querySelector(".task-toggle").click()');
     await until(() => visible('没有上报总用量的请求'));
     assert.deepEqual(await evaluate('[...document.querySelectorAll(".task-detail dd")].map(e => e.innerText)'), ['23','11','8','4']);

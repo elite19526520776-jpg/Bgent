@@ -64,7 +64,48 @@ function TokenBreakdown({usage, t, locale}: Pick<Props, 't' | 'locale'> & {usage
       <dd>{number(value, locale)}</dd></div>)}</dl>;
 }
 
-function RecentTasks({state, t, locale}: Pick<Props, 'state' | 't' | 'locale'>) {
+const dollars = new Intl.NumberFormat('en-US', {style: 'currency', currency: 'USD'});
+const fractional = new Intl.NumberFormat('en-US', {style: 'currency', currency: 'USD', maximumFractionDigits: 9});
+function usd(value: number | null) {
+  if (value == null) return '—';
+  return (value < 0.01 ? fractional : dollars).format(value);
+}
+
+function ApiEstimate({usage, pricing, t, act, busy}: Pick<Props, 't' | 'act' | 'busy'> & {
+  usage: ReceiptUsage; pricing: NonNullable<State['codexUsage']>['pricing'];
+}) {
+  const cost = usage.apiCost;
+  if (!usage.records) return null;
+  return <div className="api-estimate">
+    <div className="cost-line">
+      <span>{t('API equivalent (USD)', 'API 折合估算（美元）')} <strong>{usd(cost.usd)}</strong></span>
+      <span>{cost.priced < usage.records ? t('Partial coverage', '未全部计价') : t('Priced requests', '已计价请求')} · {cost.priced} / {usage.records}</span>
+      {(cost.assumed > 0 || cost.noModel > 0) && <label>
+        {cost.assumed > 0 ? t(cost.assumed + ' assumed', cost.assumed + ' 条按此模型估算') :
+          t(cost.noModel + ' without model', cost.noModel + ' 条缺少模型')}
+        <select aria-label={t('Assumed model', '估算模型')} value={pricing.fallback} disabled={busy}
+          onChange={e => void act('pricingModel', e.target.value)}>
+          <option value="">{t('Exclude', '不换算')}</option>
+          {pricing.models.map(id => <option key={id} value={id}>{id}</option>)}
+        </select></label>}
+    </div>
+    <details>
+      <summary>{t('Calculation details', '换算明细')} · {t('Standard rates, separate from your bill', '按标准价估算，实际费用以账单为准')}</summary>
+      {cost.priced > 0 && <>
+        <div>{t('Uncached input', '未缓存输入')} {usd(cost.uncachedUsd)} · {t('Cached input', '缓存输入')} {usd(cost.cachedUsd)} · {t('Output', '输出')} {usd(cost.outputUsd)}</div>
+        <div>{t('USD per million tokens · uncached / cached / output', '每百万 Token 美元单价 · 未缓存输入 / 缓存输入 / 输出')}</div>
+        {cost.groups.map(g => <div key={g.model + g.long}>{g.model} {g.long && t('Long context', '长上下文')} × {g.requests} · {g.inputRate} / {g.cacheRate} / {g.outputRate} · {usd(g.usd)}</div>)}
+      </>}
+      {cost.unsupported > 0 && <div>{t('Unsupported model', '模型暂无对应价格')} × {cost.unsupported}</div>}
+      {cost.incomplete > 0 && <div>{t('Missing or inconsistent token counts', '用量缺失或不一致')} × {cost.incomplete}</div>}
+      <div>{t('The assumed model only applies to receipts without a model. Tool fees and special rates are excluded.',
+        '估算模型仅用于缺少模型名的记录，不会修改 Codex。未计入工具费和特殊费率。')}</div>
+      <button onClick={() => void act('openPricing')}>{t('OpenAI pricing', 'OpenAI 官方定价')} ↗</button> · {t('Rates checked', '价格核对日期')} {pricing.date}
+    </details>
+  </div>;
+}
+
+function RecentTasks({state, t, locale, act, busy}: Props) {
   const [selected, setSelected] = useState('');
   const [issues, setIssues] = useState(false);
   const updated = (task: State['tasks'][number]) => state.codexUsage?.turns[task.id]?.end?.at ?? task.at;
@@ -78,6 +119,7 @@ function RecentTasks({state, t, locale}: Pick<Props, 'state' | 't' | 'locale'>) 
         {[t('Task', '任务'), t('Status', '状态'), t('Tools', '工具调用'), t('Repeats', '重复'), t('Failures', '失败'), 'Token', t('Updated', '更新时间')].map(label => <th key={label}>{label}</th>)}
       </tr></thead><tbody>{rows.map(task => {
         const item = state.codexUsage?.turns[task.id];
+        const usage = item && item.usage.records === task.requests && item.usage.total === task.tokens ? item.usage : null;
         const expanded = selected === task.id;
         return <Fragment key={task.id}><tr className={expanded ? 'selected-task' : ''}>
           <td><button className="task-toggle mono" aria-expanded={expanded} onClick={() => setSelected(expanded ? '' : task.id)}>
@@ -87,13 +129,15 @@ function RecentTasks({state, t, locale}: Pick<Props, 'state' | 't' | 'locale'>) 
             {!item?.end && task.status && <small>{codeLabel(task.status, t)}</small>}</td>
           <td>{task.tools}</td><td className={task.repeats ? 'flagged' : ''}>{task.repeats}</td>
           <td className={task.failures ? 'flagged' : ''}>{task.failures}</td>
-          <td>{number(task.tokens, locale)}{task.missingUsage > 0 && task.tokens != null && <small>{t('Partial', '部分上报')}</small>}</td>
+          <td>{number(task.tokens, locale)}{task.missingUsage > 0 && task.tokens != null && <small>{t('Partial', '部分上报')}</small>}
+            {usage && usage.apiCost.usd != null && <small>≈ {usd(usage.apiCost.usd)} {usage.apiCost.priced < usage.records && t('(partial)', '（部分）')}</small>}</td>
           <td>{when(updated(task), locale)}</td>
         </tr>
         {expanded && <tr className="task-detail"><td colSpan={7}>
           <strong>{t('Model requests', '模型请求')} · {task.requests}</strong>
-          {item && item.usage.records === task.requests && item.usage.total === task.tokens ?
-            <TokenBreakdown usage={item.usage} t={t} locale={locale}/> :
+          {usage && state.codexUsage ? <>
+            <TokenBreakdown usage={usage} t={t} locale={locale}/>
+            <ApiEstimate usage={usage} pricing={state.codexUsage.pricing} t={t} act={act} busy={busy}/></> :
             <p>{t('The retained events do not cover this entire task.', '留存事件不足以还原本轮完整用量。')}</p>}
           <small>{t('Requests without a reported total', '没有上报总用量的请求')} · {task.missingUsage}</small>
         </td></tr>}</Fragment>;
@@ -156,9 +200,10 @@ function Overview({state, t, locale, go, act, busy}: Props & {go: (view: View) =
         <span className={'signal-state ' + (live && !policy.paused ? 'is-live' : '')}><i/>{policy.paused ? t('Paused', '已暂停') :
           live ? t('Receiving events', '近期收到事件') : state.listener ? t('No recent events', '近期暂无操作') :
             state.install ? (state.healthy ? t('Awaiting first event', '等待首个事件') : t('Check connection', '需要检查连接')) : t('Not connected', '未连接')}</span></div>
-      {today && today.records > 0 ? <>
+      {state.codexUsage && today && today.records > 0 ? <>
         <h2 className="daily-title">{t('Codex usage today', '今日 Codex 用量')}</h2>
         <TokenBreakdown usage={today} t={t} locale={locale}/>
+        <ApiEstimate usage={today} pricing={state.codexUsage.pricing} t={t} act={act} busy={busy}/>
         <p className="coverage">{t('Requests with totals', '已上报总用量的请求')} · {today.measured} / {today.records}
           {t(' · Retained local events only. Subscription quota is separate.', ' · 仅统计本机留存的事件，订阅剩余额度请单独查看。')}</p>
         {!state.healthy && <p>{t('Connection changed. Check Connections to resume monitoring.', '连接配置已变化，请在接入管理中检查。')}</p>}
@@ -178,7 +223,7 @@ function Overview({state, t, locale, go, act, busy}: Props & {go: (view: View) =
         {!state.install && state.cli.version && <button className="signal-button" disabled={blocked} onClick={() => void act('hookInstall', 'tasks')}>{t('Start monitoring Codex', '开始监测 Codex')}</button>}
         <button className="signal-button" onClick={() => go('connections')}>{t('Connections', '接入管理')} <Icon name="arrow" size={16}/></button></div>
     </section>
-    {state.install?.tasks && <RecentTasks state={state} t={t} locale={locale}/>}
+    {state.install?.tasks && <RecentTasks state={state} t={t} locale={locale} act={act} busy={busy}/>}
     <div className="metrics">
       <div><span>{t('Retained hook events', '已留存 Hook 事件')}</span><strong>{number(hookCount, locale)}</strong></div>
       <div><span>{t('Audited denials', '已审计的拦截')}</span><strong>{number(blockCount, locale)}</strong></div>

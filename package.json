@@ -1,6 +1,6 @@
 {
   "name": "bgent",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "description": "Budget Guard Agent — local supervision for Codex",
   "author": "Bgent contributors",
   "license": "MIT",
@@ -60,6 +60,7 @@
         "filter": [
           "hook.mjs",
           "policy.mjs",
+          "pricing.mjs",
           "store.mjs",
           "git.mjs",
           "tool-evidence.mjs",

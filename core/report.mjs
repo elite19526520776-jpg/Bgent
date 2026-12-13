@@ -1,4 +1,5 @@
 import { digest, get, taskId } from './store.mjs';
+import { defaultPricingModel, estimateApiCost, pricingDate, pricingModels, pricingSource } from './pricing.mjs';
 
 const metrics = ['total', 'input', 'cached', 'output', 'reasoning'];
 const blockingFindings = new Set(['scope', 'possible-secret', 'test-file-removed', 'test-disabled',
@@ -20,7 +21,8 @@ function summarizeUsage(rows) {
   return {...totals, records: rows.length, measured, unreported: rows.length - measured, fieldsObserved};
 }
 
-function reportedUsage(rows) {
+function reportedUsage(receipts, fallback) {
+  const rows = receipts.map(row => row.usage);
   const totals = summarizeUsage(rows);
   // Input already includes cached tokens. Subtract only within a single receipt.
   let uncached = null;
@@ -32,11 +34,14 @@ function reportedUsage(rows) {
       paired++;
     }
   }
-  return {...totals, uncached, paired};
+  return {...totals, uncached, paired, apiCost: estimateApiCost(receipts, fallback)};
 }
+
+export const pricingModel = db => get(db, 'pricing-model', defaultPricingModel);
 
 // Reuse the retained audit trail so existing installations also get the breakdown.
 export function codexUsage(db, tasks, now = Date.now()) {
+  const fallback = pricingModel(db);
   const start = new Date(now);
   start.setHours(0, 0, 0, 0);
   const today = [];
@@ -50,19 +55,20 @@ export function codexUsage(db, tasks, now = Date.now()) {
   for (const row of receipts.iterate(since, now)) {
     const details = JSON.parse(row.details);
     if (details.agent !== 'codex' || details.managed || managed.has(row.session)) continue;
-    if (row.event === 'PostModelRequest' && row.at >= start.getTime()) today.push(details.usage);
+    if (row.event === 'PostModelRequest' && row.at >= start.getTime()) today.push(details);
     if (!row.turn) continue;
     const key = row.session + ':' + row.turn;
     if (!ids.has(key)) ids.set(key, taskId(row.session, row.turn));
     const id = ids.get(key);
     if (!grouped.has(id)) continue;
-    if (row.event === 'PostModelRequest') grouped.get(id).push(details.usage);
+    if (row.event === 'PostModelRequest') grouped.get(id).push(details);
     else if (!ended.has(id)) ended.set(id, {event: row.event, at: row.at});
   }
   return {
-    today: reportedUsage(today),
+    pricing: {fallback, models: pricingModels, date: pricingDate},
+    today: reportedUsage(today, fallback),
     turns: Object.fromEntries(tasks.map(task => [task.id, {
-      usage: reportedUsage(grouped.get(task.id)), end: ended.get(task.id) ?? null,
+      usage: reportedUsage(grouped.get(task.id), fallback), end: ended.get(task.id) ?? null,
     }])),
   };
 }
@@ -122,7 +128,8 @@ function reportFromSnapshot(db, windows, at) {
     if (/^repeat-|^review-test-integrity$|^patch-unverified$/.test(row.code)) signals[row.code] = (signals[row.code] ?? 0) + row.count;
   }
   const hook = db.prepare("SELECT details FROM events WHERE at>=? AND source='hook' AND event='PostModelRequest'")
-    .all(checkpointAt).map(({details}) => JSON.parse(details).usage);
+    .all(checkpointAt).map(({details}) => JSON.parse(details));
+  const fallback = pricingModel(db);
   const managed = db.prepare('SELECT details FROM managed_usage WHERE at>=?').all(checkpointAt)
     .map(({details}) => JSON.parse(details));
   const scan = get(db, 'check');
@@ -130,7 +137,9 @@ function reportFromSnapshot(db, windows, at) {
   for (const item of scan?.findings ?? []) quality[item.code] = (quality[item.code] ?? 0) + 1;
   return {
     schema: 1, at, checkpointAt: checkpointAt || null, eventCoverageStartAt: oldest,
-    usage: {hook: summarizeUsage(hook), managed: summarizeUsage(managed), distinctSourcesMayOverlap: true},
+    usage: {hook: summarizeUsage(hook.map(row => row.usage)), managed: summarizeUsage(managed), distinctSourcesMayOverlap: true},
+    apiCostEstimate: {source: pricingSource, date: pricingDate, tier: 'standard', fallback: fallback || null,
+      hook: estimateApiCost(hook, fallback)},
     officialQuota: windows.map(({pool, poolId, kind, used, minutes, reset, observedAt}) =>
       ({pool, poolId, kind, used, minutes, reset, observedAt})),
     task: taskEvidence(db), quality, interventions, signals, eventCounts: groups,

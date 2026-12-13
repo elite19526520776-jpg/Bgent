@@ -3,6 +3,7 @@ import { comparePaths, editPaths, errorFingerprint, failedTestDigest, operation,
 import { inspectTestPatch, useTestException } from './patch-guard.mjs';
 import { absoluteFile, inside, physicalPath } from './git.mjs';
 import { identityField, normalizeHook } from './agents.mjs';
+import { receiptModel } from './pricing.mjs';
 import { digest, get, logEvent, put, readPolicy, taskId, transaction } from './store.mjs';
 
 export const HOOK_EVENTS = ['SessionStart', 'SessionEnd', 'UserPromptSubmit', 'PreModelRequest',
@@ -173,6 +174,7 @@ export function processHook(db, payload, installId = '', agent = 'codex') {
   const modelUsage = event === 'PostModelRequest' && value.token_usage ? tokenCounts(value.token_usage) : null;
   const status = ['completed', 'failed', 'cancelled'].includes(value.status) ? value.status : null;
   const summary = { agent, tool: isTool ? (['Bash', 'apply_patch', 'Read', 'Edit', 'Write', 'NotebookEdit'].includes(value.tool_name) ? value.tool_name : 'other') : undefined,
+    model: event === 'PostModelRequest' ? receiptModel(value.model) : undefined,
     operation: op?.kind, status: status ?? undefined, usage: modelUsage ?? undefined };
   const fingerprint = op?.fingerprint ?? argumentsDigest;
 

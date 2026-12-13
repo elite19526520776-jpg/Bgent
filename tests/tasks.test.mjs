@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { processHook } from '../core/policy.mjs';
-import { codexUsage } from '../core/report.mjs';
+import { buildEfficiencyReport, codexUsage } from '../core/report.mjs';
 import { get, openStore, put, readPolicy, restoreFolder, savePolicy, snapshot, transaction, useTaskMonitor } from '../core/store.mjs';
 import { makeCheckpoint } from '../core/workspace.mjs';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -20,6 +20,25 @@ function fixture(t) {
   }, id);
   return {db, dispatch};
 }
+
+test('hook model, optional legacy assumption and export stay consistent', t => {
+  const {db, dispatch} = fixture(t);
+  const token_usage = {input_tokens: 19, cached_input_tokens: 11, output_tokens: 4, total_tokens: 23};
+  for (const model of ['gpt-6.2-sol', undefined, 'private-deployment']) {
+    dispatch('PostModelRequest', {model, token_usage});
+  }
+  const {tasks, events} = snapshot(db);
+  assert.doesNotMatch(JSON.stringify(events), /private-deployment/);
+  const usage = () => codexUsage(db, tasks).turns[tasks[0].id].usage;
+  const original = usage().apiCost;
+  assert.equal(original.usd, 0.0002855);
+  assert.deepEqual([original.priced, original.assumed, original.unsupported], [2, 1, 1]);
+  assert.deepEqual(buildEfficiencyReport(db).apiCostEstimate.hook, original);
+  put(db, 'pricing-model', '');
+  assert.equal(usage().apiCost.usd, 0.0000571);
+  assert.equal(usage().total, 69);
+  assert.equal(buildEfficiencyReport(db).apiCostEstimate.fallback, null);
+});
 
 test('upgrade preserves the old checkpoint and handler while detaching file supervision', async t => {
   const {db, dispatch} = fixture(t);

@@ -77,6 +77,16 @@ main { min-width: 0; }
 .task-detail dd { font-size: 16px; }
 .signal .daily-title { font-size: 23px; margin-top: 16px; }
 .signal .coverage { max-width: none; margin-top: 0; }
+.api-estimate { margin: 3px 0 12px; padding: 12px; border-radius: 7px; background: #fff9; font-size: 12px; line-height: 1.75; }
+.signal .api-estimate { background: #ffffff12; }
+.cost-line, .cost-line label { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; color: inherit; font-size: 12px; }
+.cost-line label { margin-left: auto; }
+.cost-line select { width: auto; min-height: 30px; padding: 4px 6px; color: var(--ink); font-size: 12px; }
+.cost-line strong { font-size: 21px; line-height: 1.3; vertical-align: middle; font-variant-numeric: tabular-nums; }
+.api-estimate details { margin-top: 6px; }
+.api-estimate summary { color: inherit; }
+.api-estimate details[open] summary { margin-bottom: 6px; }
+.api-estimate button { padding: 0; text-decoration: underline; background: transparent; }
 @media (max-width: 1040px) {
   .token-breakdown { grid-template-columns: repeat(2, minmax(0,1fr)); }
 }
