@@ -16,6 +16,12 @@ Task monitoring alone observes activity without reading files or blocking tools.
 
 Claude Code users can install project-local hooks in **Connections** and review them in Claude Code. The managed session interface is for Codex. [Codex hook documentation](https://learn.chatgpt.com/docs/hooks) · [Claude Code hook documentation](https://code.claude.com/docs/en/hooks)
 
+## Automatic model selection
+
+Open **Managed Codex → Connect App Server**, leave **Auto · task and price** selected, and type a question. Preview the model before sending. With no workspace selected, each question starts a temporary read-only session. To edit project files, create a workspace checkpoint first.
+
+Bgent uses local English and Chinese rules to classify the task and compares standard API prices among suitable models listed by Codex. You can override the choice. [Selection details and limits](docs/usage.md#automatic-model-selection) explain the comparison. External Codex tasks show suggestions only.
+
 ## What it does
 
 - **Repeat detection** links successful reads to a matching pre-call receipt, file revision, and output. Identical failures with unchanged inputs can be correlated across turns of one task. Progress and task size raise the threshold when additional caution is warranted.

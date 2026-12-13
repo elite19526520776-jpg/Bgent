@@ -1,3 +1,5 @@
+import type {Tier} from '../core/model-choice.mjs';
+
 export type Language = 'system' | 'en' | 'zh';
 export type Mode = 'observe' | 'balanced' | 'strict';
 export type Policy = {
@@ -30,7 +32,7 @@ export type State = {
   policy: Policy; version: string; platform: string; locale: string; busy: boolean; healthy: boolean;
   cli: {path: string | null; version: string}; listener: {at: number; event: string} | null;
   install: {path: string; backup: string | null; version: string; events: string[]; tasks: boolean} | null;
-  tasks: {id: string; at: number; event: string; tool?: string; status?: string; tools: number;
+  tasks: {id: string; at: number; event: string; tool?: string; status?: string; tier?: Tier; lastModel?: string; tools: number;
     repeats: number; failures: number; requests: number; tokens: number | null; missingUsage: number}[];
   codexUsage?: {pricing: {fallback: string; models: string[]; date: string}; today: ReceiptUsage; turns: Record<string, {
     usage: ReceiptUsage; end: {event: 'Stop' | 'Interrupt'; at: number} | null;
@@ -51,6 +53,7 @@ export type State = {
   latestHookUsage: {at: number; usage: Usage} | null;
   history: {turn: string; at: number; tokens: number; details: Usage}[];
   managed: {connected: boolean; connecting: boolean; active: boolean; windows: Quota[]; quotaAt: number | null; quotaError: string;
+    selection: {model: string | null; reason: string; tier?: Tier} | null;
     models: {id: string; label: string}[]; thread: string | null; turn: string | null; message: string;
     failure: string; usage: Usage | null; approvals: Approval[]; sessions: {id: string; model?: string; at: number}[]};
   log: {path: string; counts: Usage | null; error: string};

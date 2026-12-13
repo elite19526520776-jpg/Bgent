@@ -66,6 +66,18 @@ Only consecutive attempts within 20 minutes in the same session, agent, turn, wo
 
 Enable **Keep a local recovery copy** before taking a checkpoint if you need the captured bytes. Bgent caps the data at 8 MiB, omits links and common credential files, and counts omitted entries from the scan. Files skipped by the folder filters are outside this count. **Export recovery copy** creates a fresh subdirectory with captured files and a SHA-256 manifest. The original workspace and any changes made since capture stay in place. A new checkpoint replaces the preceding local recovery copy.
 
+## Automatic model selection
+
+Choose **Overview → Ask with auto model** or open **Managed Codex** directly. Connect the App Server and type your task. **Auto · task and price** previews the choice locally. Sending a question uses your Codex allowance. To choose yourself, select a specific model or **Codex default** before submitting.
+
+Without a workspace, Bgent requests a temporary read-only thread in a new temporary directory. Each question starts fresh. Bgent checks the sandbox and thread settings before submitting. The directory gives Codex a working location and does not restrict all file reads. For file edits and resumable conversations, select a workspace and capture its checkpoint.
+
+Bgent checks the prompt for English and Chinese task cues. Translation, arithmetic and small edits can use lightweight models. Writing tasks can use writing or coding models. Ordinary implementation and ambiguous prompts use the coding group or higher. Complex work such as concurrency, migrations, authentication and architecture requires the strongest group. A short continuation like “continue” keeps the previous model if available.
+
+Bgent filters the [Codex App Server model list](https://learn.chatgpt.com/docs/app-server) to supported candidates. It ranks them using the bundled Standard API prices for a fixed comparison of 1,000 fresh input, 4,000 cached input and 500 output tokens. Equal prices follow Bgent's model preference order. These rules can misclassify a task. The sample cost does not predict the total bill, subscription usage or task success. If no priced candidate qualifies, Bgent lets Codex choose. A rejected choice does not trigger a second model turn.
+
+For tasks started in another Codex client, expand a new task on **Overview**. Bgent records a local category when the prompt hook supplies text and a turn ID. It does not store the prompt for this feature. While disconnected, the suggestion uses the bundled catalog and may include unavailable models. [Codex model hooks](https://learn.chatgpt.com/docs/hooks) only provide diagnostic events, so Bgent cannot switch the external client's model.
+
 ## API equivalent in USD
 
 **Overview → Codex usage today** and expanded tasks display the estimated cost of sending the reported text tokens through the OpenAI API. **Calculation details** shows the three cost components, model and context tiers, request counts and unit rates. Bgent uses a local snapshot of [OpenAI Standard API pricing](https://developers.openai.com/api/docs/pricing) checked on 2026-12-13. No API key, network lookup or model call is required. The pricing link opens the official website in your browser.

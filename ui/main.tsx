@@ -3,6 +3,7 @@ import type { ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Act, Language, Mode, Policy, ReceiptUsage, State, Translate, Usage } from './state';
 import { codeLabel, Icon, Mark, nameOf, Stream, when } from './visuals';
+import { chooseModel, planModel, type Tier } from '../core/model-choice.mjs';
 import './style.css';
 
 type View = 'overview' | 'connections' | 'workspace' | 'policy' | 'managed' | 'activity';
@@ -105,6 +106,11 @@ function ApiEstimate({usage, pricing, t, act, busy}: Pick<Props, 't' | 'act' | '
   </div>;
 }
 
+function tierLabel(tier: Tier, t: Translate) {
+  return {simple: t('Simple task', '简单任务'), writing: t('Writing', '文稿处理'),
+    coding: t('General coding', '常规开发'), complex: t('Complex or sensitive', '复杂或高风险任务')}[tier];
+}
+
 function RecentTasks({state, t, locale, act, busy}: Props) {
   const [selected, setSelected] = useState('');
   const [issues, setIssues] = useState(false);
@@ -121,9 +127,11 @@ function RecentTasks({state, t, locale, act, busy}: Props) {
         const item = state.codexUsage?.turns[task.id];
         const usage = item && item.usage.records === task.requests && item.usage.total === task.tokens ? item.usage : null;
         const expanded = selected === task.id;
+        const suggestion = task.tier && chooseModel(task.tier, state.managed.connected ? state.managed.models : undefined);
         return <Fragment key={task.id}><tr className={expanded ? 'selected-task' : ''}>
           <td><button className="task-toggle mono" aria-expanded={expanded} onClick={() => setSelected(expanded ? '' : task.id)}>
-            {expanded ? '−' : '+'} #{task.id.slice(0, 6)}</button></td>
+            {expanded ? '−' : '+'} #{task.id.slice(0, 6)}</button>
+            {task.tier && <small>{tierLabel(task.tier, t)}</small>}</td>
           <td>{codeLabel(item?.end?.event ?? task.event, t)}
             {!item?.end && task.tool && <small>{task.tool}</small>}
             {!item?.end && task.status && <small>{codeLabel(task.status, t)}</small>}</td>
@@ -135,6 +143,11 @@ function RecentTasks({state, t, locale, act, busy}: Props) {
         </tr>
         {expanded && <tr className="task-detail"><td colSpan={7}>
           <strong>{t('Model requests', '模型请求')} · {task.requests}</strong>
+          {task.tier && <p>{state.managed.connected ? t('Suggested model', '建议模型') : t('Example model (availability unchecked)', '参考模型（未确认账号可用性）')}
+            {' · '}{suggestion?.id ?? t('Codex default', 'Codex 默认')}
+            {task.lastModel && task.lastModel !== 'unsupported' && <> · {t('Last reported', '最近上报')} {task.lastModel}</>}
+            <small>{t('External Codex sessions keep their own model. Use Managed Codex for automatic selection.',
+              '外部 Codex 会话自行决定模型。要自动选模，请从「受管理 Codex」发起任务。')}</small></p>}
           {usage && state.codexUsage ? <>
             <TokenBreakdown usage={usage} t={t} locale={locale}/>
             <ApiEstimate usage={usage} pricing={state.codexUsage.pricing} t={t} act={act} busy={busy}/></> :
@@ -160,6 +173,7 @@ function Overview({state, t, locale, go, act, busy}: Props & {go: (view: View) =
         <button className="signal-button" disabled={blocked} onClick={() => state.cli.version ? void act('hookInstall', 'tasks') : go('connections')}>
           {busy ? t('Connecting…', '正在连接…') : state.cli.version ? t('Start monitoring Codex', '开始监测 Codex') : t('Find Codex', '查找 Codex')} <Icon name="arrow" size={17}/></button>
         <span>{state.cli.version || t('Codex was not detected on this computer.', '尚未检测到本机 Codex。')}</span>
+        {state.cli.version && <button className="signal-button" onClick={() => go('managed')}>{t('Ask with auto model', '自动选模提问')}</button>}
       </div>
     </section>
     <Panel title={t('One-time setup', '首次连接')}>
@@ -219,6 +233,7 @@ function Overview({state, t, locale, go, act, busy}: Props & {go: (view: View) =
         state.cli.version ? t('Monitor task events from local Codex sessions across projects.', '直接查看本机不同项目的 Codex 任务动态。') :
         t('Codex was not detected. Local file checks work on their own.', '未检测到 Codex，文件检查仍可独立使用。')}</p></>}
       <div className="signal-bottom"><Stream events={state.events} t={t}/>
+        {state.install?.tasks && <button className="signal-button" onClick={() => go('managed')}>{t('Ask with auto model', '自动选模提问')} <Icon name="arrow" size={16}/></button>}
         {switchable && <button className="signal-button" disabled={blocked} onClick={() => void act('hookInstall', 'tasks')}>{t('Switch to task monitoring only', '仅监测 Codex 任务')}</button>}
         {!state.install && state.cli.version && <button className="signal-button" disabled={blocked} onClick={() => void act('hookInstall', 'tasks')}>{t('Start monitoring Codex', '开始监测 Codex')}</button>}
         <button className="signal-button" onClick={() => go('connections')}>{t('Connections', '接入管理')} <Icon name="arrow" size={16}/></button></div>
@@ -497,9 +512,13 @@ function Protection({state, act, t, busy}: Props) {
 function Managed({state, act, t, locale, busy}: Props) {
   const agent = state.managed;
   const [text, setText] = useState('');
-  const [model, setModel] = useState('');
+  const [model, setModel] = useState('auto');
   const [resume, setResume] = useState('');
   const [steer, setSteer] = useState('');
+  const question = !state.policy.root && !state.checkpoint;
+  const autoModel = model === 'auto';
+  const previous = agent.sessions.find(row => row.id === resume);
+  const plan = autoModel && text.trim() ? planModel(text, agent.models, previous?.model) : null;
   return <div className="stack">
     <Panel title={t('Local Codex App Server', '本地 Codex App Server')} extra={<Pill tone={agent.connected ? 'positive' : ''}>{agent.connected ?
       t('Connected', '已连接') : agent.connecting ? t('Connecting', '连接中') : t('Disconnected', '未连接')}</Pill>}>
@@ -509,7 +528,7 @@ function Managed({state, act, t, locale, busy}: Props) {
         <button className="primary" disabled={busy || !state.cli.version} onClick={() => void act('connect')}>{t('Connect App Server', '连接 App Server')}</button>}</div>
       {agent.failure && <p role="alert" className="error-text">{agent.failure}</p>}
     </Panel>
-    <Panel title={t('Official allowance', '官方额度')} extra={<button className="secondary" disabled={busy || !agent.connected} onClick={() => void act('quota')}>
+    <Panel className="managed-allowance" title={t('Official allowance', '官方额度')} extra={<button className="secondary" disabled={busy || !agent.connected} onClick={() => void act('quota')}>
       <Icon name="refresh" size={16}/>{t('Refresh', '刷新')}</button>}>
       {agent.windows.length ? <div className="quota-list">{agent.windows.map((row) => <div className="quota" key={row.poolId + row.kind}>
         <span><strong>{row.pool}</strong> · {row.minutes == null ? row.kind : row.minutes + ' ' + t('min window', '分钟窗口')}</span>
@@ -522,24 +541,38 @@ function Managed({state, act, t, locale, busy}: Props) {
       {agent.quotaError && <p className="error-text">{agent.quotaError}</p>}
       {agent.quotaAt && <p className="fine">{t('Last synchronized', '上次同步')} {when(agent.quotaAt, locale)} · {t('Account-wide use', '账号级用量')}</p>}
     </Panel>
-    <Panel title={t('Managed task', '受管理任务')} extra={agent.active && <Pill tone="positive">{t('Running', '运行中')}</Pill>}>
+    <Panel title={question ? t('Read-only question', '只读提问') : t('Managed task', '受管理任务')} extra={agent.active && <Pill tone="positive">{t('Running', '运行中')}</Pill>}>
       <form className="form-grid" onSubmit={(event) => {event.preventDefault();
-        void act('run', {text, model, resume}, t('Managed turn submitted.', '受管理任务已提交。'));
+        void act('run', {text, model: autoModel ? '' : model, autoModel, resume, question}, t('Managed turn submitted.', '受管理任务已提交。'));
       }}>
+        {question ? <p className="fine">{t('Each question opens a temporary read-only session. To edit files, create a workspace checkpoint.',
+          '每次提问都会新建临时只读会话，无需选文件夹。需要修改项目时，请先建立工作区检查点。')}</p> :
         <label>{t('Session', '会话')}<select value={resume} onChange={(e) => setResume(e.target.value)}><option value="">{t('New session', '新会话')}</option>
-          {agent.sessions.map((row) => <option key={row.id} value={row.id}>{when(row.at, locale)} {row.model ?? ''} · {row.id.slice(0, 8)}</option>)}</select></label>
-        <label>{t('Model', '模型')}<select value={model} onChange={(e) => setModel(e.target.value)}><option value="">{t('Codex default', 'Codex 默认')}</option>
+          {agent.sessions.map((row) => <option key={row.id} value={row.id}>{when(row.at, locale)} {row.model ?? ''} · {row.id.slice(0, 8)}</option>)}</select></label>}
+        <label>{t('Model', '模型')}<select value={model} onChange={(e) => setModel(e.target.value)}>
+          <option value="auto">{t('Auto · task and price', '自动选择 · 按难度和价格')}</option>
+          <option value="">{t('Codex default', 'Codex 默认')}</option>
           {agent.models.map((entry) => <option key={entry.id} value={entry.id}>{entry.label}</option>)}</select></label>
         <label className="span-all">{t('Task prompt', '任务提示词')}<textarea required rows={3} value={text} onChange={(e) => setText(e.target.value)} maxLength={24000}/></label>
-        <div className="actions span-all"><button className="primary" disabled={busy || !agent.connected || agent.active || !state.checkpoint}>
-          <Icon name="play" size={16}/>{t('Start managed turn', '启动受管理任务')}</button>
+        {autoModel && <div className="model-plan span-all" role="status">
+          {!agent.connected ? t('Connect to see the models available to your account.', '连接后可按账号可用模型自动选择。') :
+            !plan ? t('Type a task to preview the model before sending.', '输入任务后，这里会预览将使用的模型。') :
+            <><strong>{plan.id ?? t('Codex default', 'Codex 默认')}</strong> · {plan.reason === 'continue' ?
+              t('Continue with the previous model', '沿用上轮模型') : tierLabel(plan.tier, t)}
+              <div>{plan.reason === 'default' ? t('No matching priced model. Codex will choose.', '未找到匹配且有定价的模型，将由 Codex 选择。') :
+                plan.sampleUsd != null && t('Lowest API price for a sample of 1k fresh, 4k cached and 500 output tokens among matching models · ' + fractional.format(plan.sampleUsd),
+                '匹配模型中样例 API 费用最低 · ' + fractional.format(plan.sampleUsd) + '（按 1,000 未缓存输入、4,000 缓存输入和 500 输出 Token 比较）')}</div></>}
+        </div>}
+        <div className="actions span-all"><button className="primary" disabled={busy || !agent.connected || agent.active || (!question && !state.checkpoint) || !text.trim()}>
+          <Icon name="play" size={16}/>{question ? t('Send question', '发送问题') : t('Start managed turn', '启动受管理任务')}</button>
           {agent.active && <button className="secondary danger" type="button" disabled={!agent.turn} onClick={() => void act('interrupt')}>{t('Interrupt turn', '中断任务')}</button>}
-          <button className="secondary" type="button" disabled={busy || !state.checkpoint} onClick={async () => {
+          {!question && <button className="secondary" type="button" disabled={busy || !state.checkpoint} onClick={async () => {
             const brief = await act<string>('brief', text);
             if (brief) setText((current) => (current.trim() + '\n\n' + brief).trim().slice(0, 24000));
-          }}>{t('Add checkpoint brief', '加入检查点摘要')}</button>
-          {!state.checkpoint && <span className="fine">{t('Create a workspace checkpoint to start.', '先建立工作区检查点。')}</span>}</div>
+          }}>{t('Add checkpoint brief', '加入检查点摘要')}</button>}
+          {!question && !state.checkpoint && <span className="fine">{t('Create a workspace checkpoint to start.', '先建立工作区检查点。')}</span>}</div>
       </form>
+      {agent.selection?.model && <p className="fine">{t('Latest session model', '最近会话模型')} · {agent.selection.model}</p>}
       {agent.active && <form className="steer" onSubmit={async (event) => {
         event.preventDefault();
         await act('steer', steer, t('Feedback sent to the managed turn.', '已向受管理任务发送纠偏。'));

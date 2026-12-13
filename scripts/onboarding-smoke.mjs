@@ -68,7 +68,7 @@ async function run() {
       const win = process.platform === 'win32';
       const command = win ? ['-NoProfile', '-NonInteractive', '-Command', handler.commandWindows] : ['-c', handler.command];
       const input = JSON.stringify({session_id: 'fixture', turn_id: 'a', cwd: existing, hook_event_name: event,
-        tool_name: 'Bash', tool_use_id: 'tool', tool_input: {command: 'echo hello'},
+        prompt: 'Translate hello', tool_name: 'Bash', tool_use_id: 'tool', tool_input: {command: 'echo hello'},
         token_usage: {total_tokens: 23, input_tokens: 19, cached_input_tokens: 11, output_tokens: 4}});
       const execution = spawnSync(win ? 'powershell.exe' : '/bin/sh', command, {input, timeout: 12000, encoding: 'utf8', windowsHide: true});
       assert.equal(execution.status, 0, execution.stderr);
@@ -100,11 +100,28 @@ async function run() {
     await until(() => visible('每百万 Token 美元单价'));
     await evaluate('document.querySelector(".task-toggle").click()');
     await until(() => visible('没有上报总用量的请求'));
+    assert.equal(await visible('参考模型'), true);
     assert.deepEqual(await evaluate('[...document.querySelectorAll(".task-detail dd")].map(e => e.innerText)'), ['23','11','8','4']);
     await screenshot('tasks');
     await evaluate('document.querySelector(".task-list input").click()');
     await until(() => visible('最近任务中没有重复或失败记录'));
     await evaluate('document.querySelector(".task-list input").click()');
+    await click('自动选模提问');
+    await until(() => visible('只读提问'));
+    assert.equal(await evaluate('document.querySelector(".form-grid select").value'), 'auto');
+    await click('连接 App Server');
+    await until(async () => (await status()).managed.connected, 30000);
+    await evaluate(`(() => {
+      const field = document.querySelector('.form-grid textarea');
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field, '排查并发写入导致的死锁');
+      field.dispatchEvent(new Event('input', {bubbles:true}));
+    })()`);
+    await until(() => visible('复杂或高风险任务'));
+    await screenshot('auto-model');
+    await click('断开连接');
+    await until(async () => !(await status()).managed.connected);
+    await click('总览');
+    await until(() => visible('最近的 Codex 任务'));
     const removed = await evaluate('window.bgent.invoke("hookRemove")');
     assert.equal(removed.result, true);
     assert.equal((await status()).install, null);

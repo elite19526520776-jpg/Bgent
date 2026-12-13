@@ -1,5 +1,9 @@
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import { mkdtempSync, rmdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { planModel } from './model-choice.mjs';
 import { sameWorkspacePath } from './git.mjs';
 import { digest, get, logEvent, put, readPolicy } from './store.mjs';
 import { tokenCounts } from './policy.mjs';
@@ -139,6 +143,8 @@ export class ManagedCodex {
   quotaAt = null;
   quotaError = '';
   models = [];
+  selection = null;
+  #questionDir = null;
   thread = null;
   turn = null;
   active = false;
@@ -156,12 +162,12 @@ export class ManagedCodex {
 
   state() {
     const {root, reserve} = readPolicy(this.db);
-    const sessions = get(this.db, 'managed-threads', []).filter((session) => session.root === root)
+    const sessions = get(this.db, 'managed-threads', []).filter((session) => root && session.root === root)
       .map(({id, model, at}) => ({id, model, at}));
     const windows = this.windows.map(({trend, sample, ...window}) => ({...window, forecast: quotaForecast({...window, trend}, reserve)}));
     return {connected: Boolean(this.rpc && !this.connecting), connecting: this.connecting, active: this.active,
       windows, quotaAt: this.quotaAt, quotaError: this.quotaError, models: this.models, thread: this.thread,
-      turn: this.turn, message: this.message, failure: this.failure, usage: this.usage,
+      turn: this.turn, message: this.message, failure: this.failure, usage: this.usage, selection: this.selection,
       approvals: [...this.approvals.values()], sessions};
   }
 
@@ -170,7 +176,8 @@ export class ManagedCodex {
     this.connecting = true;
     this.failure = '';
     try {
-      const rpc = new AppServer(executable, {cwd});
+      if (!cwd) this.#questionDir = mkdtempSync(join(tmpdir(), 'bgent-question-'));
+      const rpc = new AppServer(executable, {cwd: cwd || this.#questionDir});
       this.rpc = rpc;
       rpc.on('closed', (reason) => {
         if (this.rpc !== rpc) return;
@@ -182,6 +189,7 @@ export class ManagedCodex {
         this.windows = [];
         this.quotaAt = null;
         this.models = [];
+        this.#clearQuestionDir();
         this.failure = reason;
       });
       rpc.on('notification', (message) => {
@@ -191,11 +199,22 @@ export class ManagedCodex {
         try { this.#request(request); } catch (error) { this.failure = error.message; }
       });
       await rpc.initialize();
-      const list = await rpc.call('model/list', {limit: 100, includeHidden: false}).catch(() => null);
-      this.models = (list?.data ?? []).map((model) => ({id: model.model, label: model.displayName || model.model}));
+      const options = new Map();
+      let cursor;
+      for (let page = 0; page < 10; page++) {
+        const list = await rpc.call('model/list', {limit: 100, includeHidden: false, cursor}).catch(() => null);
+        for (const item of list?.data ?? []) {
+          if (!item.model || item.hidden || (item.inputModalities?.length && !item.inputModalities.includes('text'))) continue;
+          options.set(item.model, {id: item.model, label: item.displayName || item.model});
+        }
+        if (!list?.nextCursor || list.nextCursor === cursor) break;
+        cursor = list.nextCursor;
+      }
+      this.models = [...options.values()];
       await this.refreshQuota();
     } catch (error) {
       this.rpc?.close();
+      if (!this.rpc) this.#clearQuestionDir();
       this.failure = error.message;
       throw error;
     } finally {
@@ -290,12 +309,16 @@ export class ManagedCodex {
     return this.db.prepare('SELECT COALESCE(SUM(tokens),0) AS tokens FROM managed_usage WHERE at>=?').get(since).tokens;
   }
 
-  async run({text, model, resume}) {
+  async run({text, model, resume, autoModel = false, question = false}) {
     if (!this.rpc || this.connecting || this.active || this.#pendingOperation) throw Error('Connect Codex and finish the active turn first.');
     if (typeof text !== 'string' || !text.trim() || text.length > 24_000) throw Error('Enter a task prompt of up to 24,000 characters.');
     const policy = readPolicy(this.db);
     const baseline = get(this.db, 'checkpoint');
-    if (!sameWorkspacePath(baseline?.root, policy.root)) throw Error('Capture a checkpoint for the current workspace first.');
+    if (question === true) {
+      if (resume || policy.root || baseline || !this.#questionDir) throw Error('Reconnect without a workspace for a read-only question.');
+    } else if (question || !sameWorkspacePath(baseline?.root, policy.root)) {
+      throw Error('Capture a checkpoint for the current workspace first.');
+    }
     if (model && !this.models.some((option) => option.id === model)) throw Error('Choose an available model.');
     this.#pendingOperation = true;
     try {
@@ -319,7 +342,10 @@ export class ManagedCodex {
       const known = get(this.db, 'managed-threads', []);
       const previous = resume ? known.find((item) => item.id === resume && sameWorkspacePath(item.root, policy.root)) : null;
       if (resume && !previous) throw Error('Only Bgent-managed sessions for this workspace can be resumed.');
-      const params = {cwd: policy.root, ...(model ? {model} : {})};
+      const plan = autoModel === true && !model ? planModel(text, this.models, previous?.model) : null;
+      const selected = model || plan?.id;
+      const params = {cwd: question ? this.#questionDir : policy.root, ...(selected ? {model: selected} : {})};
+      if (question) Object.assign(params, {ephemeral: true, sandbox: 'read-only', approvalPolicy: 'never'});
       const rpc = this.rpc;
       if (!rpc) throw Error('App Server disconnected.');
       let opened;
@@ -336,9 +362,19 @@ export class ManagedCodex {
       } else {
         opened = await rpc.call('thread/start', params, 25_000);
       }
-      if (!opened?.thread?.id || this.rpc !== rpc || !sameWorkspacePath(readPolicy(this.db).root, policy.root)) {
+      const currentRoot = readPolicy(this.db).root;
+      if (!opened?.thread?.id || this.rpc !== rpc || (question ? !!currentRoot : !sameWorkspacePath(currentRoot, policy.root))) {
         throw Error('Session could not start for the selected workspace.');
       }
+      if (question && (!opened.thread.ephemeral || opened.sandbox?.type !== 'readOnly' ||
+          opened.approvalPolicy !== 'never' || !sameWorkspacePath(opened.cwd, this.#questionDir))) {
+        throw Error('Codex could not confirm the temporary read-only session. No question was sent.');
+      }
+      if (selected && opened.model !== selected) {
+        throw Error('Codex returned a different model. Choose an available model or Codex default.');
+      }
+      this.selection = {model: opened.model ?? selected ?? null, reason: plan?.reason ?? (model ? 'manual' : 'default'),
+        tier: plan?.tier};
       this.thread = opened.thread.id;
       this.turn = null;
       this.#baseline = previous ? previous.total : empty;
@@ -351,10 +387,13 @@ export class ManagedCodex {
       this.#lastSteer = 0;
       this.#budgetSent = false;
       this.#warningSent = false;
-      put(this.db, 'managed-threads', [{id: this.thread, root: policy.root, at: Date.now(), model: opened.model, total: this.#lastTotal},
-        ...known.filter((item) => item.id !== this.thread)].slice(0, 200));
+      const entry = {id: this.thread, root: policy.root, at: Date.now(), model: this.selection.model, total: this.#lastTotal};
+      const threads = [entry, ...known.filter(item => item.id !== this.thread)];
+      put(this.db, 'managed-threads', [...threads.filter(item => item.root).slice(0, 200),
+        ...threads.filter(item => !item.root).slice(0, 12)]);
       this.active = true;
-      const response = await rpc.call('turn/start', {threadId: this.thread, input: inputText(text.trim())}, 25_000);
+      const response = await rpc.call('turn/start', {threadId: this.thread, input: inputText(text.trim()),
+        ...(selected ? {model: selected} : {})}, 25_000);
       this.turn ??= response.turn.id;
       return this.thread;
     } catch (error) {
@@ -419,6 +458,12 @@ export class ManagedCodex {
     if (policy.mode === 'strict' && policy.authorizeInterrupt) {
       try { await this.interrupt(reason); } catch (error) { this.failure = error.message; }
     }
+  }
+
+  #clearQuestionDir() {
+    if (!this.#questionDir) return;
+    try { rmdirSync(this.#questionDir); } catch { /* Leave non-empty or busy directories intact. */ }
+    this.#questionDir = null;
   }
 
   disconnect() {

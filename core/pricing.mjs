@@ -3,7 +3,7 @@
 export const pricingDate = '2026-12-13';
 export const pricingSource = 'https://developers.openai.com/api/docs/pricing';
 export const defaultPricingModel = 'gpt-6.3-astra';
-const rates = {
+export const rates = {
   'gpt-6.3-astra': [8, 0.4, 40],
   'gpt-6.2-astra': [8, 0.4, 40],
   'gpt-6.2-sol': [2, 0.1, 10],

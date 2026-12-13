@@ -4,6 +4,7 @@ import { inspectTestPatch, useTestException } from './patch-guard.mjs';
 import { absoluteFile, inside, physicalPath } from './git.mjs';
 import { identityField, normalizeHook } from './agents.mjs';
 import { receiptModel } from './pricing.mjs';
+import { taskTier } from './model-choice.mjs';
 import { digest, get, logEvent, put, readPolicy, taskId, transaction } from './store.mjs';
 
 export const HOOK_EVENTS = ['SessionStart', 'SessionEnd', 'UserPromptSubmit', 'PreModelRequest',
@@ -103,6 +104,8 @@ function recordTurn(db, context, summary, result, repeat) {
     id, firstSeen: Date.now(), tools: 0, failures: 0, repeats: 0, requests: 0, tokens: null, missingUsage: 0,
   };
   if (event === 'PreToolUse') task.tools++;
+  if (summary.tier) task.tier = summary.tier;
+  if (summary.model) task.lastModel = summary.model;
   if (event === 'PostToolUse' && result?.code > 0) task.failures++;
   if (repeat) task.repeats++;
   if (event === 'PostModelRequest') {
@@ -185,6 +188,9 @@ export function processHook(db, payload, installId = '', agent = 'codex') {
     const managed = agent === 'codex' && installId && get(db, 'managed-threads', []).some((item) => item.id === value.session_id);
     if (managed) summary.managed = true;
     if (current.paused) return {};
+    if (monitor && !managed && event === 'UserPromptSubmit' && typeof value.prompt === 'string' && value.prompt.trim()) {
+      summary.tier = taskTier(value.prompt.slice(0, 24_000));
+    }
     if (installId && !managed) put(db, 'hook-seen-' + installId, {at: Date.now(), event, agent});
     if (modelUsage) put(db, 'hook-usage', {usage: modelUsage, at: Date.now()});
     if (passive) {
