@@ -126,15 +126,20 @@ export function runCheck(cwd, executable, args, timeout = 120_000) {
     child.stdout.on('data', append);
     child.stderr.on('data', append);
     child.once('error', (error) => { failure = error.message; });
+    let drainTimer;
     const timer = setTimeout(() => {
       timedOut = true;
       child.kill('SIGKILL');
-      // A child process can inherit pipe handles. Release our readers on timeout.
-      child.stdout.destroy();
-      child.stderr.destroy();
+      // Drain queued output first. Descendants can keep inherited pipes open.
+      drainTimer = setTimeout(() => {
+        truncated = true;
+        child.stdout.destroy();
+        child.stderr.destroy();
+      }, 500);
     }, timeout);
     child.once('close', (code, signal) => {
       clearTimeout(timer);
+      clearTimeout(drainTimer);
       resolveResult({
         at, elapsed: Date.now() - at, code, signal, timedOut, truncated, failure,
         output: Buffer.concat(chunks).toString('utf8'),

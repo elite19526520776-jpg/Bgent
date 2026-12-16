@@ -20,7 +20,7 @@ Claude Code users can install project-local hooks in **Connections** and review 
 
 Open **Managed Codex → Connect App Server**, leave **Auto · task and price** selected, and type a question. Preview the model before sending. With no workspace selected, each question starts a temporary read-only session. To edit project files, create a workspace checkpoint first.
 
-Bgent uses local English and Chinese rules to classify the task and compares standard API prices among suitable models listed by Codex. You can override the choice. [Selection details and limits](docs/usage.md#automatic-model-selection) explain the comparison. External Codex tasks show suggestions only.
+Bgent uses local English and Chinese rules to classify the task and compares standard API prices among suitable models listed by Codex. Expand **Compare other eligible models** to see the sample cost for each alternative and switch models before sending. [Selection details and limits](docs/usage.md#automatic-model-selection) explain the comparison. External Codex tasks show suggestions only.
 
 ## What it does
 

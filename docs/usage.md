@@ -70,6 +70,8 @@ Enable **Keep a local recovery copy** before taking a checkpoint if you need the
 
 Choose **Overview → Ask with auto model** or open **Managed Codex** directly. Connect the App Server and type your task. **Auto · task and price** previews the choice locally. Sending a question uses your Codex allowance. To choose yourself, select a specific model or **Codex default** before submitting.
 
+When several priced models qualify, expand **Compare other eligible models** to see the alternatives ordered by sample cost. **Use model** changes the selection without sending the task. Choose **Auto · task and price** again to resume automatic selection. A short definition such as “What is a deadlock?” can use a lightweight model. A request to diagnose and fix a deadlock requires the complex group.
+
 Without a workspace, Bgent requests a temporary read-only thread in a new temporary directory. Each question starts fresh. Bgent checks the sandbox and thread settings before submitting. The directory gives Codex a working location and does not restrict all file reads. For file edits and resumable conversations, select a workspace and capture its checkpoint.
 
 Bgent checks the prompt for English and Chinese task cues. Translation, arithmetic and small edits can use lightweight models. Writing tasks can use writing or coding models. Ordinary implementation and ambiguous prompts use the coding group or higher. Complex work such as concurrency, migrations, authentication and architecture requires the strongest group. A short continuation like “continue” keeps the previous model if available.

@@ -118,6 +118,20 @@ async function run() {
     })()`);
     await until(() => visible('复杂或高风险任务'));
     await screenshot('auto-model');
+    await evaluate(`(() => {
+      const field = document.querySelector('.form-grid textarea');
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field, '什么是死锁？');
+      field.dispatchEvent(new Event('input', {bubbles:true}));
+    })()`);
+    await until(() => visible('简单任务'));
+    await until(() => evaluate('!!document.querySelector(".model-option")'));
+    await evaluate('document.querySelector(".model-plan summary").click()');
+    await screenshot('compare-models');
+    const alternative = await evaluate('document.querySelector(".model-option span").textContent');
+    await evaluate('document.querySelector(".model-option button").click()');
+    await until(() => evaluate('!document.querySelector(".model-plan")'));
+    assert.equal(await evaluate('document.querySelector(".form-grid select").value'), alternative);
+    assert.equal((await status()).managed.thread, null);
     await click('断开连接');
     await until(async () => !(await status()).managed.connected);
     await click('总览');

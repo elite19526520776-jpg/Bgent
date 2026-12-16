@@ -175,6 +175,9 @@ input[type=checkbox], input[type=radio] { accent-color: var(--primary); width: 1
 .span-all { grid-column: 1 / -1; }
 .managed-allowance { order: 1; }
 .model-plan { padding: 11px 14px; border-radius: 6px; background: #eef0fa; color: #353d72; font-size: 13px; line-height: 1.6; }
+.model-option { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 12px; border-bottom: 1px solid #d8dcef; font-variant-numeric: tabular-nums; }
+.model-option span { overflow-wrap: anywhere; }
+.model-plan small { display: block; margin-top: 8px; }
 .budget-grid { grid-template-columns: repeat(3,minmax(0,1fr)); }
 .mode-options { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 9px; }
 .mode-options label { display: grid; gap: 7px; align-content: start; grid-template-columns: auto 1fr; border: 1px solid #d8d9df;

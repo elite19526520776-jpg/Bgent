@@ -140,9 +140,22 @@ test('snapshot discounts existing dirty findings and detects incremental test we
 
 test('local check executes only explicit argv and reports exit evidence', async (t) => {
   const {repo} = fixture(t);
-  const result = await runCheck(repo, process.execPath, ['-e', 'console.error("test output"); process.exit(3)'], 5000);
+  const result = await runCheck(repo, process.execPath, ['-e', 'console.error("test output"); process.exitCode = 3'], 30_000);
+  assert.equal(result.timedOut, false);
+  assert.equal(result.truncated, false);
   assert.equal(result.code, 3);
   assert.match(result.output, /test output/);
+});
+
+test('local check limits retained output and still enforces the execution deadline', async t => {
+  const {repo} = fixture(t);
+  const verbose = await runCheck(repo, process.execPath, ['-e', 'process.stderr.write("x".repeat(150000))']);
+  assert.equal(verbose.code, 0);
+  assert.equal(verbose.truncated, true);
+  assert.equal(verbose.output.length, 128 * 1024);
+  const hung = await runCheck(repo, process.execPath, ['-e', 'setInterval(() => {}, 1000)'], 250);
+  assert.equal(hung.timedOut, true);
+  assert.notEqual(hung.code, 0);
 });
 
 test('rate limits preserve official windows and token usage fields', () => {

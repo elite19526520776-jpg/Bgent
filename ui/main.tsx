@@ -561,7 +561,17 @@ function Managed({state, act, t, locale, busy}: Props) {
               t('Continue with the previous model', '沿用上轮模型') : tierLabel(plan.tier, t)}
               <div>{plan.reason === 'default' ? t('No matching priced model. Codex will choose.', '未找到匹配且有定价的模型，将由 Codex 选择。') :
                 plan.sampleUsd != null && t('Lowest API price for a sample of 1k fresh, 4k cached and 500 output tokens among matching models · ' + fractional.format(plan.sampleUsd),
-                '匹配模型中样例 API 费用最低 · ' + fractional.format(plan.sampleUsd) + '（按 1,000 未缓存输入、4,000 缓存输入和 500 输出 Token 比较）')}</div></>}
+                '匹配模型中样例 API 费用最低 · ' + fractional.format(plan.sampleUsd) + '（按 1,000 未缓存输入、4,000 缓存输入和 500 输出 Token 比较）')}</div>
+              {!!plan.alternatives?.length && <details>
+                <summary>{t('Compare other eligible models', '比较其他可用模型')} · {plan.alternatives.length}</summary>
+                {plan.alternatives.map(option => <div className="model-option" key={option.id}>
+                  <span>{option.id}</span><strong>{fractional.format(option.sampleUsd)}</strong>
+                  <button type="button" className="text-button" onClick={() => setModel(option.id)}
+                    aria-label={t('Use ', '选用 ') + option.id}>{t('Use model', '选用')}</button>
+                </div>)}
+                <small>{t('Sample API prices only. Actual usage and subscription costs vary.',
+                  '按同一组样例 Token 比价，实际用量与订阅扣费可能不同。')}</small>
+              </details>}</>}
         </div>}
         <div className="actions span-all"><button className="primary" disabled={busy || !agent.connected || agent.active || (!question && !state.checkpoint) || !text.trim()}>
           <Icon name="play" size={16}/>{question ? t('Send question', '发送问题') : t('Start managed turn', '启动受管理任务')}</button>

@@ -22,6 +22,26 @@ test('select the least expensive suitable visible model, independent of catalog 
   assert.equal(taskTier('Translate ' + 'A'.repeat(1000)), 'coding');
 });
 
+test('classify the requested action separately from terms in short definitions', () => {
+  for (const prompt of ['什么是死锁？', '解释一下 API', 'What is authentication?', 'Translate production']) {
+    assert.equal(taskTier(prompt), 'simple', prompt);
+  }
+  for (const prompt of ['解释一下死锁并修复', '排查并发写入', 'Refactor multiple files', 'What is authentication? Implement it']) {
+    assert.equal(taskTier(prompt), 'complex', prompt);
+  }
+  assert.equal(taskTier('修改错别字并补测试'), 'coding');
+  assert.equal(taskTier('Write an email'), 'writing');
+});
+
+test('comparison contains distinct eligible alternatives in ascending sample cost order', () => {
+  const plan = planModel('Implement export', [...models, {id: 'custom'}, ...models]);
+  assert.deepEqual(plan.alternatives.map(row => row.id), ['gpt-6.1-sol', 'gpt-6.3-astra']);
+  assert.equal(plan.sampleUsd, plan.alternatives[0].sampleUsd);
+  assert.ok(plan.sampleUsd < plan.alternatives[1].sampleUsd);
+  assert.deepEqual(planModel('Debug a race condition', models).alternatives, []);
+  assert.equal(planModel('继续', models, 'gpt-6.3-astra').alternatives, undefined);
+});
+
 test('external tasks only keep a local classification and reported model', t => {
   const db = openStore(':memory:');
   t.after(() => db.close());
