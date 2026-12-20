@@ -18,12 +18,16 @@ jobs:
         include:
           - os: windows-latest
             bundle: windows-x64
+            arch: x64
           - os: macos-latest
             bundle: macos-arm64
+            arch: arm64
           - os: macos-15-intel
             bundle: macos-x64
+            arch: x64
           - os: ubuntu-24.04
             bundle: linux-x64
+            arch: x64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
@@ -35,7 +39,8 @@ jobs:
       - run: npm test
       - run: npm run benchmark
       - run: npm audit --omit=dev --audit-level=high
-      - run: npm run dist
+      - name: Build desktop artifact
+        run: npm run dist -- --${{ matrix.arch }}
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
       - run: node --disable-warning=ExperimentalWarning scripts/desktop-smoke.mjs
