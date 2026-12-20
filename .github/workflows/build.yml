@@ -35,7 +35,8 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - run: npm ci
+      - name: Install dependencies with retries
+        run: npm ci --fetch-retries=5 --fetch-retry-factor=2 --fetch-retry-mintimeout=20000 --fetch-retry-maxtimeout=120000 --fetch-timeout=300000
       - run: npm test
       - run: npm run benchmark
       - run: npm audit --omit=dev --audit-level=high
