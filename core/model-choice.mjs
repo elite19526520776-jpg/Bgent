@@ -65,3 +65,11 @@ export function planModel(text, models, previousModel) {
   const [choice, ...alternatives] = rankModels(tier, models);
   return {tier, ...choice, alternatives, reason: choice ? 'price' : 'default'};
 }
+
+// Other providers expose model families, not a shared API price catalog.
+export function clientModel(agent, text, ids) {
+  const tier = taskTier(text);
+  if (agent === 'claude-code') return tier === 'complex' ? 'opus' : tier === 'simple' ? 'haiku' : 'sonnet';
+  const family = tier === 'complex' || tier === 'coding' ? /-pro\b/i : /-flash\b/i;
+  return ids.find(id => /^gemini-/i.test(id) && family.test(id)) ?? '';
+}

@@ -132,12 +132,21 @@ function reportFromSnapshot(db, windows, at) {
   const fallback = pricingModel(db);
   const managed = db.prepare('SELECT details FROM managed_usage WHERE at>=?').all(checkpointAt)
     .map(({details}) => JSON.parse(details));
+  const questions = db.prepare("SELECT details FROM events WHERE at>=? AND source='client' AND event='question'")
+    .all(checkpointAt).map(({details}) => JSON.parse(details));
+  const clients = {};
+  for (const agent of ['claude-code', 'antigravity']) {
+    const rows = questions.filter(row => row.agent === agent);
+    const priced = rows.filter(row => Number.isFinite(row.usd) && row.usd >= 0);
+    clients[agent] = {...summarizeUsage(rows), priced: priced.length,
+      reportedUsd: priced.length ? priced.reduce((sum, row) => sum + row.usd, 0) : null};
+  }
   const scan = get(db, 'check');
   const quality = {};
   for (const item of scan?.findings ?? []) quality[item.code] = (quality[item.code] ?? 0) + 1;
   return {
     schema: 1, at, checkpointAt: checkpointAt || null, eventCoverageStartAt: oldest,
-    usage: {hook: summarizeUsage(hook.map(row => row.usage)), managed: summarizeUsage(managed), distinctSourcesMayOverlap: true},
+    usage: {hook: summarizeUsage(hook.map(row => row.usage)), managed: summarizeUsage(managed), clients, distinctSourcesMayOverlap: true},
     apiCostEstimate: {source: pricingSource, date: pricingDate, tier: 'standard', fallback: fallback || null,
       hook: estimateApiCost(hook, fallback)},
     officialQuota: windows.map(({pool, poolId, kind, used, minutes, reset, observedAt}) =>

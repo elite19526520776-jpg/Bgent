@@ -6,7 +6,7 @@ import { physicalPath } from './git.mjs';
 
 const defaults = {
   mode: 'observe', paused: false, authorizeRepeat: false, authorizeRetryGuard: false, authorizeScope: false, authorizeTestIntegrity: false,
-  authorizeInterrupt: false, root: '', hookId: '', claudeHookId: '', repeat: 3, failures: 3, maxInterventions: 1,
+  authorizeInterrupt: false, root: '', hookId: '', claudeHookId: '', antigravityHookId: '', repeat: 3, failures: 3, maxInterventions: 1,
   cooldownSeconds: 90, allowed: [], forbidden: [], maxFiles: 20, maxDeps: 2,
   reserve: 0, maxTokens: 0, maxRequests: 0, maxMinutes: 0, dailyTokens: 0, weeklyTokens: 0,
   language: 'system',
@@ -160,9 +160,10 @@ export function logEvent(db, {source = 'local', event, session = '', turn = '', 
 export function snapshot(db) {
   // Structured cloning preserves keys whose value is undefined. Omit the
   // internal IDs entirely so saving the form sends only editable preferences.
-  const {hookId, claudeHookId, ...policy} = readPolicy(db);
+  const {hookId, claudeHookId, antigravityHookId, ...policy} = readPolicy(db);
   const install = get(db, 'installation');
   const claude = get(db, 'claude-installation');
+  const gravity = get(db, 'antigravity-installation');
   const events = db.prepare('SELECT id,at,source,event,session,turn,code,details FROM events ORDER BY id DESC LIMIT 100')
     .all().map((row) => ({...row, details: JSON.parse(row.details)}));
   const totals = db.prepare('SELECT source,event,code,COUNT(*) AS count FROM events GROUP BY source,event,code').all();
@@ -180,8 +181,12 @@ export function snapshot(db) {
     install: install && {path: install.path, backup: install.backup, version: install.version, events: install.events, tasks: !!install.tasks},
     tasks: install?.tasks ? get(db, 'codex-tasks', []) : [],
     listener: install ? get(db, 'hook-seen-' + hookId) : null,
-    claudeInstall: claude && {path: claude.path, backup: claude.backup, events: claude.events},
+    claudeInstall: claude && {path: claude.path, backup: claude.backup, events: claude.events, tasks: !!claude.tasks},
+    claudeTasks: claude?.tasks ? get(db, 'claude-code-tasks', []) : [],
     claudeListener: claude ? get(db, 'hook-seen-' + claudeHookId) : null,
+    gravityInstall: gravity && {path: gravity.path, backup: gravity.backup, events: gravity.events, tasks: !!gravity.tasks},
+    gravityTasks: gravity?.tasks ? get(db, 'antigravity-tasks', []) : [],
+    gravityListener: gravity ? get(db, 'hook-seen-' + antigravityHookId) : null,
     latestHookUsage: get(db, 'hook-usage'),
     verification: get(db, 'verification'),
     acceptance: get(db, 'acceptance'),

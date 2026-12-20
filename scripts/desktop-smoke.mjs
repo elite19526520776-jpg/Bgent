@@ -133,7 +133,12 @@ try {
   assert.equal(report.partial, false);
   assert.ok(report.findings.some((item) => item.code === 'test-disabled'));
   await invoke('policy', {language: 'zh', paused: true});
-  await sleep(2800);
+  const deadline = Date.now() + 12000;
+  while (Date.now() < deadline) {
+    const text = await evaluate('document.body.innerText');
+    if (text.includes('监督总览') && text.includes('已暂停')) break;
+    await sleep(200);
+  }
   assert.match(await evaluate('document.body.innerText'), /监督总览/);
   assert.match(await evaluate('document.body.innerText'), /已暂停/);
   await evaluate('[...document.querySelectorAll("nav button")].find((b) => b.innerText === "工作区").click()');

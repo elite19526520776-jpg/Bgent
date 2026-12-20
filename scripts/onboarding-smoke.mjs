@@ -11,6 +11,9 @@ async function run() {
   for (const name of ['userData', 'documents', 'codex', 'existing']) mkdirSync(join(base, name));
   app.setPath('userData', join(base, 'userData'));
   app.setPath('documents', join(base, 'documents'));
+  app.setPath('home', base);
+  assert.equal(app.getPath('home'), base);
+  process.env.CLAUDE_CONFIG_DIR = join(base, 'claude');
   process.env.CODEX_HOME = join(base, 'codex');
   const withCodex = process.argv.includes('--with-codex');
   if (!withCodex) {
@@ -41,7 +44,9 @@ async function run() {
   const status = () => evaluate('window.bgent.invoke("status").then(r => r.result)');
   await until(() => evaluate('!!window.bgent && !!document.querySelector("nav")'));
   await evaluate('window.bgent.invoke("policy", {language:"zh"})');
-  await until(() => visible('直接监测 Codex 任务'));
+  await until(() => visible('直接监测本机 AI 任务'));
+  assert.ok(await visible('监测 Claude Code'));
+  assert.ok(await visible('监测 Antigravity'));
   assert.equal(await visible('选择项目文件夹'), false);
   async function screenshot(name) {
     if (process.env.CI) return;
@@ -53,6 +58,49 @@ async function run() {
     } finally { window.webContents.debugger.detach(); }
   }
   await screenshot('welcome');
+  async function checkExternalMonitors() {
+    await click('监测 Claude Code');
+    await until(async () => (await status()).claudeHealthy);
+    assert.equal((await evaluate('window.bgent.invoke("gravityMonitor")')).result, true);
+    const connected = await status();
+    assert.equal(connected.gravityHealthy, true);
+    assert.equal(connected.claudeInstall.path, join(base, 'claude', 'settings.json'));
+    assert.equal(connected.gravityInstall.path, join(base, '.gemini', 'config', 'hooks.json'));
+    const claude = JSON.parse(readFileSync(connected.claudeInstall.path, 'utf8')).hooks;
+    const gravity = JSON.parse(readFileSync(connected.gravityInstall.path, 'utf8')).Bgent;
+    function deliver(handler, payload) {
+      const win = process.platform === 'win32';
+      const cmd = win && !handler.shell;
+      const shell = !win ? '/bin/sh' : cmd ? process.env.ComSpec :
+        join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+      const args = !win ? ['-c', handler.command] : cmd ? ['/d','/s','/c','"' + handler.command + '"'] :
+        ['-NoProfile', '-NonInteractive', '-Command', handler.command];
+      const result = spawnSync(shell, args, {windowsVerbatimArguments: cmd, windowsHide: true,
+        timeout: 12000, input: JSON.stringify(payload), encoding: 'utf8'});
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(JSON.parse(result.stdout), {});
+    }
+    for (const event of ['UserPromptSubmit', 'Stop']) {
+      deliver(claude[event][0].hooks[0], {hook_event_name: event, session_id: 'fixture', prompt: '翻译 hello', cwd: existing});
+    }
+    for (const event of ['PreInvocation', 'PostInvocation', 'Stop']) {
+      deliver(gravity[event][0], {hookEventName: event, conversationId: 'fixture', lastUserInput: 'Translate hello',
+        cwd: '', modelName: 'gemini-flash'});
+    }
+    await until(() => visible('模型调用'));
+    const both = await status();
+    assert.equal(both.claudeTasks[0].event, 'Stop');
+    assert.equal(both.claudeTasks[0].tier, 'simple');
+    assert.equal(both.gravityTasks[0].requests, 1);
+    assert.equal(both.gravityTasks[0].event, 'Stop');
+    assert.equal(both.checkpoint, null);
+    await screenshot('agents');
+    assert.equal((await evaluate('window.bgent.invoke("gravityRemove")')).result, true);
+    assert.equal((await status()).claudeHealthy, true);
+    assert.equal((await evaluate('window.bgent.invoke("claudeRemove")')).result, true);
+    await until(() => visible('直接监测本机 AI 任务'));
+  }
+  await checkExternalMonitors();
   if (withCodex) {
     await click('开始监测 Codex');
     await until(() => visible('等待首个事件'));
@@ -134,6 +182,9 @@ async function run() {
     assert.equal((await status()).managed.thread, null);
     await click('断开连接');
     await until(async () => !(await status()).managed.connected);
+    await click('Claude Code');
+    await until(async () => await visible('发送至 Claude Code') || await visible('重新检测'));
+    await screenshot('claude');
     await click('总览');
     await until(() => visible('最近的 Codex 任务'));
     const removed = await evaluate('window.bgent.invoke("hookRemove")');

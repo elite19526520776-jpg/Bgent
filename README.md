@@ -2,23 +2,25 @@
 
 **Budget Guard Agent** · **Less waste. Better code.**
 
-Bgent is a local-first desktop supervisor for AI coding agents. It uses official Codex hooks and App Server APIs, Git evidence, and static analysis. Its supervision loop makes zero extra model requests. The desktop interface supports English and Simplified Chinese.
+Bgent monitors local **Codex**, **Claude Code** and **Google Antigravity** tasks through official hooks. Monitoring makes zero extra model requests. The desktop interface supports English and Simplified Chinese.
 
 ## Quick start
 
-1. Install Bgent and click **Start monitoring Codex** in **Overview**. Confirm the addition to your Codex user settings. No project selection or Git setup is required.
-2. Review and trust Bgent in Codex Desktop **Settings → Hooks** or CLI `/hooks`. Start a local task in any project.
-3. Check **Codex usage today** and **Recent Codex tasks**. Select a task number for token counts and the estimated USD equivalent at OpenAI Standard API rates. The first task appears after Bgent receives a turn event.
+1. Choose your agent in **Overview** and confirm the user hook configuration. Add more agents in **Connections**. You can monitor all three without selecting a folder or setting up Git.
+2. Review Bgent in Codex **Settings → Hooks** or Claude Code `/hooks`. For Antigravity, start a new conversation in the app, IDE or CLI.
+3. Start a task and check **Overview** for the first event, tools, repeats and failures. For Codex, select a task number for token counts and the estimated USD equivalent at OpenAI Standard API rates.
 
 Open **Calculation details** to see model rates, cached input, output and pricing coverage. For records without a model, choose an assumed model or **Exclude**. This [offline estimate](docs/usage.md#api-equivalent-in-usd) is independent of your actual bill and subscription quota.
 
 Task monitoring alone observes activity without reading files or blocking tools. **Workspace** adds optional file checks and scoped protection. Existing folder-only connections stay restricted until you explicitly switch. See [setup, coverage and advanced controls](docs/usage.md).
 
-Claude Code users can install project-local hooks in **Connections** and review them in Claude Code. The managed session interface is for Codex. [Codex hook documentation](https://learn.chatgpt.com/docs/hooks) · [Claude Code hook documentation](https://code.claude.com/docs/en/hooks)
+Claude Code also offers project-local protection. The Claude Code and Antigravity monitoring hooks do not supply full token receipts. [Codex hooks](https://learn.chatgpt.com/docs/hooks) · [Claude Code hooks](https://code.claude.com/docs/en/hooks) · [Antigravity hooks](https://antigravity.google/docs/hooks/)
 
 ## Automatic model selection
 
-Open **Managed Codex → Connect App Server**, leave **Auto · task and price** selected, and type a question. Preview the model before sending. With no workspace selected, each question starts a temporary read-only session. To edit project files, create a workspace checkpoint first.
+Open **Ask an agent** and choose a client. For Claude Code or Antigravity, install and sign in to the corresponding CLI. Preview the [task-based selection](docs/usage.md#claude-code-and-antigravity) or choose a model yourself. Sending a question uses your account.
+
+For Codex, choose **Connect App Server**, leave **Auto · task and price** selected, and type a question. With no workspace selected, each Codex question starts a temporary read-only session. To edit project files, create a workspace checkpoint first.
 
 Bgent uses local English and Chinese rules to classify the task and compares standard API prices among suitable models listed by Codex. Expand **Compare other eligible models** to see the sample cost for each alternative and switch models before sending. [Selection details and limits](docs/usage.md#automatic-model-selection) explain the comparison. External Codex tasks show suggestions only.
 

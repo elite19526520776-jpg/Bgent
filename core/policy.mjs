@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { comparePaths, editPaths, errorFingerprint, failedTestDigest, operation, readTextDigest, toolResult, workspaceFingerprint } from './tool-evidence.mjs';
 import { inspectTestPatch, useTestException } from './patch-guard.mjs';
 import { absoluteFile, inside, physicalPath } from './git.mjs';
-import { identityField, normalizeHook } from './agents.mjs';
+import { identityField, installationKey, normalizeHook } from './agents.mjs';
 import { receiptModel } from './pricing.mjs';
 import { taskTier } from './model-choice.mjs';
 import { digest, get, logEvent, put, readPolicy, taskId, transaction } from './store.mjs';
@@ -91,7 +91,8 @@ function recordTurn(db, context, summary, result, repeat) {
   const {event, session, turn} = context;
   if (!turn) return;
   const id = taskId(session, turn);
-  const tasks = get(db, 'codex-tasks', []);
+  const taskKey = summary.agent + '-tasks';
+  const tasks = get(db, taskKey, []);
   const previous = tasks.find(item => item.id === id);
   // Older summaries can have their terminal event overwritten by a late receipt.
   if (!previous?.firstSeen) {
@@ -106,7 +107,8 @@ function recordTurn(db, context, summary, result, repeat) {
   if (event === 'PreToolUse') task.tools++;
   if (summary.tier) task.tier = summary.tier;
   if (summary.model) task.lastModel = summary.model;
-  if (event === 'PostToolUse' && result?.code > 0) task.failures++;
+  if ((event === 'PostToolUse' && result?.code > 0) || summary.failed) task.failures++;
+  if (event === 'PostInvocation') task.requests++;
   if (repeat) task.repeats++;
   if (event === 'PostModelRequest') {
     task.requests++;
@@ -116,31 +118,48 @@ function recordTurn(db, context, summary, result, repeat) {
   }
   // A model or tool receipt can arrive after its turn has already stopped.
   if (task.event === 'Stop' || task.event === 'Interrupt') {
-    put(db, 'codex-tasks', tasks);
+    put(db, taskKey, tasks);
     return;
   }
   task.at = Date.now();
   task.event = event;
   task.tool = summary.tool;
   task.status = summary.status;
-  put(db, 'codex-tasks', [task, ...tasks.filter(item => item.id !== id)].slice(0, 12));
+  put(db, taskKey, [task, ...tasks.filter(item => item.id !== id)].slice(0, 12));
+}
+
+// Neither external client guarantees a turn ID. Group receipts under the
+// write lock, using Claude's prompt or Antigravity's completed loop boundary.
+function externalTurn(db, session, event, agent) {
+  const last = db.prepare("SELECT id,event,turn FROM events WHERE source='hook' AND session=? ORDER BY id DESC LIMIT 1").get(session);
+  if (event === 'SessionStart') return '';
+  const restart = agent === 'antigravity' && event === 'PreInvocation' && last?.turn &&
+    db.prepare("SELECT 1 FROM events WHERE session=? AND turn=? AND source='hook' AND event IN ('Stop','Interrupt') LIMIT 1")
+      .get(session, last.turn);
+  if (event === 'UserPromptSubmit' || !last?.turn || restart) {
+    return digest(session + ':' + (last?.id ?? 0));
+  }
+  return last.turn;
 }
 
 export function processHook(db, payload, installId = '', agent = 'codex') {
   const value = normalizeHook(payload, agent);
   const event = value?.hook_event_name;
-  if (!HOOK_EVENTS.includes(event) || typeof value.cwd !== 'string' || !value.session_id) return {};
+  if ((!HOOK_EVENTS.includes(event) && !(agent === 'antigravity' && ['PreInvocation', 'PostInvocation'].includes(event))) ||
+      typeof value?.cwd !== 'string' || typeof value.session_id !== 'string' || !value.session_id) return {};
   const policy = readPolicy(db);
   if (installId && policy[identityField(agent)] !== installId) return {};
-  const monitor = agent === 'codex' && !!installId && get(db, 'installation')?.tasks === true;
+  const monitor = !!installId && get(db, installationKey(agent))?.tasks === true;
+  if (agent === 'antigravity' && !monitor) return {};
+  const external = monitor && agent !== 'codex';
   const root = physicalPath(policy.root);
   const cwd = root && physicalPath(value.cwd);
-  const passive = !root || !cwd || !inside(root, cwd);
+  const passive = external || !root || !cwd || !inside(root, cwd);
   if (passive && !monitor) return {};
   const session = key(agent === 'codex' ? value.session_id : agent + '\0' + value.session_id);
-  const prompt = agent === 'claude-code' && db.prepare("SELECT id FROM events WHERE session=? AND event='UserPromptSubmit' ORDER BY id DESC LIMIT 1").get(session);
+  const prompt = !external && agent === 'claude-code' && db.prepare("SELECT id FROM events WHERE session=? AND event='UserPromptSubmit' ORDER BY id DESC LIMIT 1").get(session);
   const context = {event, source: 'hook', session, turn: key(value.turn_id) || (prompt ? key(session + ':' + prompt.id) : '')};
-  const argumentsDigest = value.tool_input ? digest(JSON.stringify([payload.tool_name, value.tool_input])) : '';
+  const argumentsDigest = value.tool_input ? digest(JSON.stringify([value.tool_name, value.tool_input])) : '';
   const isTool = event === 'PreToolUse' || event === 'PostToolUse';
   const op = isTool && !passive ? operation(value, root, cwd, agent) : null;
   let state = '';
@@ -165,7 +184,7 @@ export function processHook(db, payload, installId = '', agent = 'codex') {
   const result = event === 'PostToolUse' ? toolResult(value.tool_response) : null;
   let edits = pre && !passive && value.tool_name === 'apply_patch'
     ? editPaths(value.tool_input?.command, root, cwd) : [];
-  if (pre && agent === 'claude-code' && typeof value.edit_path === 'string') {
+  if (!passive && pre && agent === 'claude-code' && typeof value.edit_path === 'string') {
     const edit = absoluteFile(root, cwd, value.edit_path);
     edits = edit ? [edit.path, edit.canonicalPath] : ['[outside workspace]'];
   }
@@ -188,7 +207,15 @@ export function processHook(db, payload, installId = '', agent = 'codex') {
     const managed = agent === 'codex' && installId && get(db, 'managed-threads', []).some((item) => item.id === value.session_id);
     if (managed) summary.managed = true;
     if (current.paused) return {};
-    if (monitor && !managed && event === 'UserPromptSubmit' && typeof value.prompt === 'string' && value.prompt.trim()) {
+    if (external) {
+      context.turn = externalTurn(db, session, event, agent);
+      if (agent === 'antigravity' && value.background) context.event = 'Background';
+      if (value.failed) summary.failed = true;
+      if (typeof value.model === 'string' && /^(?:claude|gemini|gpt)-[a-z0-9.-]{1,72}$/i.test(value.model)) summary.model = value.model;
+      if (agent === 'antigravity' && isTool && ['run_command', 'view_file', 'read_file', 'write_file', 'edit_file', 'write_to_file',
+        'replace_file_content', 'multi_replace_file_content', 'grep_search', 'list_dir'].includes(value.tool_name)) summary.tool = value.tool_name;
+    }
+    if (monitor && !managed && (event === 'UserPromptSubmit' || event === 'PreInvocation') && typeof value.prompt === 'string' && value.prompt.trim()) {
       summary.tier = taskTier(value.prompt.slice(0, 24_000));
     }
     if (installId && !managed) put(db, 'hook-seen-' + installId, {at: Date.now(), event, agent});
@@ -201,7 +228,7 @@ export function processHook(db, payload, installId = '', agent = 'codex') {
       const repeated = event === 'PostToolUse' && !!context.turn && !!fingerprint &&
         db.prepare("SELECT COUNT(*) AS n FROM events WHERE session=? AND turn=? AND event='PostToolUse' AND fingerprint=?")
           .get(session, context.turn, fingerprint).n >= current.repeat - 1;
-      const code = repeated ? 'repeat-operation' : result?.code > 0 ? 'tool-failure' : '';
+      const code = repeated ? 'repeat-operation' : result?.code > 0 || summary.failed ? 'tool-failure' : '';
       if (!managed) recordTurn(db, context, summary, result, repeated);
       logEvent(db, {...context, ident, fingerprint, code, details: {...summary, passive: true, exitCode: result?.code}});
       return {};

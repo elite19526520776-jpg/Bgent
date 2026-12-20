@@ -1,5 +1,25 @@
 # User guide
 
+## Claude Code and Antigravity
+
+Choose **Monitor Claude Code** or **Monitor Antigravity** on first launch. On an existing installation, use **Connections**. Both monitors work alongside Codex without changing your workspace or requiring Git. Bgent shows the destination before writing and backs up existing files alongside the original. Keep backups private, especially if your settings contain credentials.
+
+- **Claude Code** uses `~/.claude/settings.json` or the directory in `CLAUDE_CONFIG_DIR`. Review the connection with `/hooks` and start a fresh session. To switch between project protection and cross-project monitoring, disconnect the previous Claude connection first. [Claude Code hooks](https://code.claude.com/docs/en/hooks)
+- **Antigravity** uses a named Bgent entry in `~/.gemini/config/hooks.json`, shared by the app, IDE and CLI. Start a new conversation. If you customized that entry, Bgent leaves it alone and reports a conflict. [Antigravity hooks](https://antigravity.google/docs/hooks/)
+
+**Overview** separates the last twelve tasks for each agent. Claude prompts and Antigravity loop boundaries group events into tasks. Antigravity model calls count completed invocation events. A background stop keeps the task open. Missing or out-of-order events can make the summaries incomplete. **Pause** suspends collection for all agents. Use **Connections** to disconnect one agent independently.
+
+These user hooks observe tool activity and failures. They do not block actions, change the model in an external session, or provide full token and cost receipts. Seeing a connection configured does not confirm delivery. If no events arrive, check your client version, hook settings and organization policy.
+
+### Direct questions
+
+In **Ask an agent**, choose an installed and signed-in CLI. Preview the model or override it before sending. The selection uses local rules, with no price comparison across providers. Each question starts in a temporary directory. The client's own policies, data retention and account limits apply. Cancelling a local request cannot reverse usage already incurred.
+
+- [Claude Code](https://code.claude.com/docs/en/cli-reference) uses Haiku for simple questions, Sonnet for writing and regular coding, and Opus for complex tasks. Tools are disabled for this request. Model access depends on your account.
+- [Antigravity CLI](https://antigravity.google/docs/cli/headless/) uses Plan mode with your CLI permissions. Bgent looks for Gemini Flash for simple questions and writing, or Gemini Pro for coding and complex tasks, among IDs returned by `agy models`. If no match is available it leaves model selection to the CLI. Plan mode does not guarantee read-only execution.
+
+Bgent displays the final CLI receipt when available. The efficiency report groups successful direct questions in `usage.clients`. Claude totals include fresh input, cache reads, cache writes and output. Antigravity totals use the final reported count once. USD amounts are client estimates only where reported. Missing amounts remain unknown. No OpenAI rates are applied to these requests. Bgent saves receipt metadata locally and omits question and answer text from the audit log.
+
 ## Monitor Codex without a workspace
 
 Click **Overview → Start monitoring Codex**. Review the proposed change to your Codex user hooks, then trust Bgent in Codex Desktop **Settings → Hooks** or CLI `/hooks`. Start a new task in any local project. If Bgent cannot locate Codex, open **Connections** to select a compatible Codex executable.
@@ -32,10 +52,12 @@ File checks show changes made by any program. Connect an agent separately for to
 | --- | --- |
 | Local Codex Desktop and CLI hooks | Event receipts, reported model usage, repeat detection, exact file-read denials, patch scope, and test-integrity decisions on supported calls |
 | Bgent-managed Codex | Official quota windows, streamed turns, manual steering, authorized interruption, and resuming Bgent-owned sessions |
+| Claude Code and Antigravity user hooks | Cross-project task summaries, repeat flags and reported failures |
+| Direct Claude Code and Antigravity CLI questions | Model preview, manual selection and reported token totals |
 | Claude Code project hooks | Read receipts, scoped Write/Edit/NotebookEdit, command failure evidence and authorized repeat-read denials for verified full reads |
 | Selected local JSONL and PID | Incremental read-only log metadata and process memory sampling |
 
-Install and remove hooks from **Connections**. The confirmation shows the affected path. Existing configuration gets a byte-preserving backup. Bgent merges its Codex entries into a project's `.codex/hooks.json` or the Codex user hook file. The Claude adapter uses `.claude/settings.local.json`. Each client keeps its own hook review and ordinary permissions. Windows Claude hooks use the documented PowerShell shell form. [Codex Hooks](https://learn.chatgpt.com/docs/hooks) · [Claude Code Hooks](https://code.claude.com/docs/en/hooks)
+Install and remove hooks from **Connections**. The confirmation shows the affected path. Existing configuration gets a byte-preserving backup. Bgent merges its Codex entries into a project's `.codex/hooks.json` or the Codex user hook file. The Claude project adapter uses `.claude/settings.local.json`. Each client keeps its own hook review and ordinary permissions. Windows Claude hooks use the documented PowerShell shell form. [Codex Hooks](https://learn.chatgpt.com/docs/hooks) · [Claude Code Hooks](https://code.claude.com/docs/en/hooks)
 
 Codex's official protocol controls supported tools and Bgent-owned turns. Cloud sessions, specialized tool paths, shell pipelines and shell-driven edits may have different event coverage. Codex unified execution may deliver only tool output. Exact matched bytes can establish read delivery, while an absent exit code remains unknown. Bgent can report later changes through the workspace scanner. Claude Code test-integrity review is available through the common workspace scanner, while pre-tool test protection targets supported Codex patches. For persistent Linux hooks, use the installed Deb build with a stable command path. [Codex App Server](https://learn.chatgpt.com/docs/app-server)
 
@@ -45,7 +67,7 @@ Codex's official protocol controls supported tools and Bgent-owned turns. Cloud 
 - **Balanced** allows verified repeated full-file read denials when the operator enables the permission. The per-turn limit and cooldown bound the number of interventions.
 - **Strict** adds optional failed test retry, scope, test-integrity, and managed interruption permissions.
 
-A decision requires all its evidence. A verified read matches the same file contents, tool input, and pre/post receipts. File changes invalidate the match. A large or progressing task may require another repeat. Command repetition and identical failures with incomplete evidence produce advisory signals. Use **Pause** to suspend supervision, or **Interrupt turn** to pause work on a managed turn. Resume that session explicitly from its entry in Managed Codex.
+A decision requires all its evidence. A verified read matches the same file contents, tool input, and pre/post receipts. File changes invalidate the match. A large or progressing task may require another repeat. Command repetition and identical failures with incomplete evidence produce advisory signals. Use **Pause** to suspend supervision, or **Interrupt turn** to pause work on a managed turn. Resume that session explicitly from its entry in **Ask an agent → Codex**.
 
 For protected test changes, a Codex patch can be denied when the supported syntax establishes a deletion, new focus or skip affecting existing tests, or an obvious literal assertion replacement. Uncertain hunks stay reviewable in the incremental scanner. For an intended change, open its denial in **Activity** and approve one exact retry. The retry is bound to the workspace, checkpoint, session, turn, patch and the file contents that underlie the decision. It expires after five minutes.
 
@@ -68,7 +90,7 @@ Enable **Keep a local recovery copy** before taking a checkpoint if you need the
 
 ## Automatic model selection
 
-Choose **Overview → Ask with auto model** or open **Managed Codex** directly. Connect the App Server and type your task. **Auto · task and price** previews the choice locally. Sending a question uses your Codex allowance. To choose yourself, select a specific model or **Codex default** before submitting.
+Choose **Overview → Ask with auto model** or open **Ask an agent → Codex** directly. Connect the App Server and type your task. **Auto · task and price** previews the choice locally. Sending a question uses your Codex allowance. To choose yourself, select a specific model or **Codex default** before submitting.
 
 When several priced models qualify, expand **Compare other eligible models** to see the alternatives ordered by sample cost. **Use model** changes the selection without sending the task. Choose **Auto · task and price** again to resume automatic selection. A short definition such as “What is a deadlock?” can use a lightweight model. A request to diagnose and fix a deadlock requires the complex group.
 

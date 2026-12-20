@@ -3,7 +3,7 @@ import type { ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Act, Language, Mode, Policy, ReceiptUsage, State, Translate, Usage } from './state';
 import { codeLabel, Icon, Mark, nameOf, Stream, when } from './visuals';
-import { chooseModel, planModel, type Tier } from '../core/model-choice.mjs';
+import { chooseModel, clientModel, planModel, taskTier, type Tier } from '../core/model-choice.mjs';
 import './style.css';
 
 type View = 'overview' | 'connections' | 'workspace' | 'policy' | 'managed' | 'activity';
@@ -30,18 +30,19 @@ function UsageGrid({usage, t, locale}: {usage: Usage | null; t: Translate; local
 function ActivityTable({state, t, locale, act, compact = false}: Pick<Props, 'state' | 't' | 'locale'> & {act?: Act; compact?: boolean}) {
   const [source, setSource] = useState('');
   const rows = state.events.filter((row) => !source || row.source === source).slice(0, compact ? 6 : 100);
-  const sourceName = (key: string) => ({hook: 'Hook', 'app-server': 'App Server', local: t('Local', '本地'), log: t('Read-only log', '只读日志')})[key] ?? key;
+  const sourceName = (key: string) => ({hook: 'Hook', 'app-server': 'App Server', client: t('CLI questions', '命令行提问'), local: t('Local', '本地'), log: t('Read-only log', '只读日志')})[key] ?? key;
   return <>
     {!compact && <label className="inline-label">{t('Source', '来源')} <select value={source} onChange={(e) => setSource(e.target.value)}>
       <option value="">{t('All sources', '全部来源')}</option>
-      {['hook', 'app-server', 'local', 'log'].map((item) => <option key={item} value={item}>{sourceName(item)}</option>)}
+      {['hook', 'app-server', 'client', 'local', 'log'].map((item) => <option key={item} value={item}>{sourceName(item)}</option>)}
     </select></label>}
     {rows.length === 0 ? <Empty>{t('No events have been recorded for this source.', '此来源暂无事件。')}</Empty> :
       <div className="table-scroll"><table><thead><tr><th>{t('Event', '事件')}</th><th>{t('Source', '来源')}</th><th>{t('Time', '时间')}</th>
         {!compact && <th>{t('Evidence', '证据')}</th>}</tr></thead><tbody>{rows.map((row) => <tr key={row.id}>
         <td><strong>{row.code && row.code !== 'read-ok' ? codeLabel(row.code, t) : codeLabel(row.event, t)}</strong>
           {row.code && row.code !== 'read-ok' && <small>{row.event}</small>}</td>
-        <td>{row.source === 'hook' && row.details.agent === 'claude-code' ? 'Claude Code Hook' : sourceName(row.source)}</td><td className="mono">{when(row.at, locale)}</td>
+        <td>{row.source === 'hook' || row.source === 'client' ? row.details.agent === 'claude-code' ? 'Claude Code' :
+          row.details.agent === 'antigravity' ? 'Antigravity' : 'Codex' : sourceName(row.source)}</td><td className="mono">{when(row.at, locale)}</td>
         {!compact && <td>{row.code === 'blocked-test-retry' && typeof row.details.matches === 'number' &&
           <small>{t('Same failure ' + row.details.matches + ' times. Check the previous error before rerunning.',
             '同一测试连续失败 ' + row.details.matches + ' 次，代码未变。请先排查上次的报错。')}</small>}
@@ -160,25 +161,70 @@ function RecentTasks({state, t, locale, act, busy}: Props) {
   </Panel>;
 }
 
+function OtherAgents({state, act, t, locale, busy, setup = false}: Props & {setup?: boolean}) {
+  return <>{(['claude', 'gravity'] as const).map(key => {
+    const claude = key === 'claude';
+    const name = claude ? 'Claude Code' : 'Antigravity';
+    const install = state[`${key}Install`];
+    const listener = state[`${key}Listener`];
+    const tasks = state[`${key}Tasks`];
+    const healthy = state[`${key}Healthy`];
+    if (!setup && !install) return null;
+    return <Panel key={key} title={name} extra={<Pill tone={healthy && listener && !state.policy.paused ? 'positive' : ''}>
+      {!install ? t('Not connected', '未连接') : !healthy ? t('Check configuration', '请检查配置') :
+        state.policy.paused ? t('Paused', '已暂停') : listener ? t('Event received', '已收到事件') : t('Waiting for first event', '等待首个事件')}</Pill>}>
+      {install && !install.tasks ? <p>{t('Project hooks only. Remove this connection first to monitor all projects.',
+        '当前只保护所选项目。如需跨项目监测，请先移除此连接。')}</p> :
+        <p>{claude ? t('Monitor all local Claude Code projects. Review with /hooks and start a new session.',
+          '跨项目监测本机 Claude Code。连接后用 /hooks 审核并开启新会话。') :
+          t('Monitor Antigravity App, IDE and CLI from their shared user hooks. Start a new conversation after connecting.',
+            '通过共享的用户 Hooks 监测 Antigravity 桌面应用、IDE 和 CLI。连接后请新建对话。')}</p>}
+      {setup && install && <p className="path">{install.path}</p>}
+      {listener && <p className="fine">{codeLabel(listener.event, t)} · {when(listener.at, locale)}</p>}
+      {setup ? <div className="actions">{install ?
+        <button className="secondary" disabled={busy} onClick={() => void act(key + 'Remove')}>{t('Disconnect ', '断开 ') + name}</button> :
+        <><button className="primary" disabled={busy} onClick={() => void act(key + 'Monitor')}>{t('Monitor ', '监测 ') + name}</button>
+          {claude && state.policy.root && <button className="secondary" disabled={busy} onClick={() => void act('claudeInstall')}>
+            {t('Protect selected project only', '仅保护所选项目')}</button>}</>}</div> :
+        install?.tasks && tasks.length > 0 && <>
+          <div className="table-scroll"><table><thead><tr>
+            {[t('Task', '任务'), t('Status', '状态'), t('Tools', '工具调用'), t('Repeats', '重复'), t('Failures', '失败'),
+              ...(claude ? [] : [t('Model calls', '模型调用')]), t('Updated', '更新时间')].map(title => <th key={title}>{title}</th>)}
+          </tr></thead><tbody>{tasks.map(task => <tr key={task.id}>
+            <td>#{task.id.slice(0,6)}{task.tier && <small>{tierLabel(task.tier,t)}</small>}</td>
+            <td>{codeLabel(task.event,t)}<small>{task.tool ?? task.lastModel}</small></td>
+            <td>{task.tools}</td><td>{task.repeats}</td><td>{task.failures}</td>
+            {!claude && <td>{task.requests}</td>}<td>{when(task.at,locale)}</td>
+          </tr>)}</tbody></table></div>
+          <p className="fine">{t('These hooks do not report token totals or cost.', '这些 Hooks 未提供 Token 总量或费用。')}</p>
+        </>}
+    </Panel>;
+  })}</>;
+}
+
 function Overview({state, t, locale, go, act, busy}: Props & {go: (view: View) => void}) {
   const blocked = busy || state.busy || state.managed.active || state.managed.connecting;
   const {checkpoint, check, policy} = state;
-  if (!checkpoint && !state.install) return <div className="stack">
+  const others = state.claudeInstall || state.gravityInstall;
+  if (!checkpoint && !state.install && !others) return <div className="stack">
     <section className="signal welcome">
       <Icon name="activity" size={32}/>
-      <h2>{t('Follow Codex as it works', '直接监测 Codex 任务')}</h2>
-      <p>{t('See tool calls, repeated actions, failures and reported token use across local Codex projects. No folder setup required.',
-        '跨项目查看本机 Codex 的工具调用、重复操作、失败和已上报的 Token 用量。无需指定文件夹。')}</p>
+      <h2>{t('Monitor local agent tasks', '直接监测本机 AI 任务')}</h2>
+      <p>{t('Follow Codex, Claude Code and Antigravity across projects. No folder setup required.',
+        '跨项目监测 Codex、Claude Code 和 Antigravity 的工具调用、重复操作和失败，无需指定文件夹。')}</p>
       <div className="actions">
         <button className="signal-button" disabled={blocked} onClick={() => state.cli.version ? void act('hookInstall', 'tasks') : go('connections')}>
-          {busy ? t('Connecting…', '正在连接…') : state.cli.version ? t('Start monitoring Codex', '开始监测 Codex') : t('Find Codex', '查找 Codex')} <Icon name="arrow" size={17}/></button>
-        <span>{state.cli.version || t('Codex was not detected on this computer.', '尚未检测到本机 Codex。')}</span>
-        {state.cli.version && <button className="signal-button" onClick={() => go('managed')}>{t('Ask with auto model', '自动选模提问')}</button>}
+          {state.cli.version ? t('Start monitoring Codex', '开始监测 Codex') : t('Find Codex', '查找 Codex')}</button>
+        <button className="signal-button" disabled={busy} onClick={() => void act('claudeMonitor')}>{t('Monitor Claude Code', '监测 Claude Code')}</button>
+        <button className="signal-button" disabled={busy} onClick={() => void act('gravityMonitor')}>{t('Monitor Antigravity', '监测 Antigravity')}</button>
       </div>
     </section>
-    <Panel title={t('One-time setup', '首次连接')}>
-      <p>{t('Confirm the connection, then review Bgent under Settings → Hooks in Codex. Start a new task in any local project.',
-        '确认连接后，在 Codex 的“设置 → Hooks”里审核 Bgent。接下来，照常在任意本地项目里发起新任务即可。')}</p>
+    <Panel title={t('After connecting', '连接后怎么用')} extra={
+      <button className="secondary" onClick={() => go('managed')}>{t('Ask with auto model', '自动选模提问')}</button>}>
+      <p>{t('Review Bgent in Codex Settings → Hooks or Claude Code /hooks. In Antigravity, start a new conversation in the app, IDE or CLI.',
+        '在 Codex 的「设置 → Hooks」或 Claude Code 的 /hooks 中审核 Bgent。使用 Antigravity 时，在桌面应用、IDE 或命令行中新建对话即可。')}</p>
+      <p>{t('Open Connections to add more agents. You can monitor all three at once.',
+        '在「接入管理」里可继续添加助手，三者可以同时监测。')}</p>
       <p className="fine">{t('Activity stays on this computer. Monitoring alone does not read project files or block actions.',
         '任务记录保存在本机。单独开启任务监测不会读取项目文件或拦截操作。')}</p>
     </Panel>
@@ -209,7 +255,7 @@ function Overview({state, t, locale, go, act, busy}: Props & {go: (view: View) =
         <button className="text-button" onClick={() => go('workspace')}>{t('Details and settings', '查看详情与设置')} <Icon name="arrow" size={15}/></button>
       </div>
     </Panel>}
-    <section className="signal">
+    {(!others || state.install) && <section className="signal">
       <div className="signal-top"><span>{state.install?.tasks ? t('All local Codex projects', '本机所有 Codex 项目') : t('Codex connection', 'Codex 连接')}</span>
         <span className={'signal-state ' + (live && !policy.paused ? 'is-live' : '')}><i/>{policy.paused ? t('Paused', '已暂停') :
           live ? t('Receiving events', '近期收到事件') : state.listener ? t('No recent events', '近期暂无操作') :
@@ -237,7 +283,10 @@ function Overview({state, t, locale, go, act, busy}: Props & {go: (view: View) =
         {switchable && <button className="signal-button" disabled={blocked} onClick={() => void act('hookInstall', 'tasks')}>{t('Switch to task monitoring only', '仅监测 Codex 任务')}</button>}
         {!state.install && state.cli.version && <button className="signal-button" disabled={blocked} onClick={() => void act('hookInstall', 'tasks')}>{t('Start monitoring Codex', '开始监测 Codex')}</button>}
         <button className="signal-button" onClick={() => go('connections')}>{t('Connections', '接入管理')} <Icon name="arrow" size={16}/></button></div>
-    </section>
+    </section>}
+    <div className="actions"><button className="text-button" onClick={() => go('connections')}>
+      {t('Manage Codex, Claude Code and Antigravity', '管理 Codex、Claude Code 和 Antigravity')} <Icon name="arrow" size={16}/></button></div>
+    {others && <div className="stack"><OtherAgents state={state} act={act} t={t} locale={locale} busy={busy}/></div>}
     {state.install?.tasks && <RecentTasks state={state} t={t} locale={locale} act={act} busy={busy}/>}
     <div className="metrics">
       <div><span>{t('Retained hook events', '已留存 Hook 事件')}</span><strong>{number(hookCount, locale)}</strong></div>
@@ -290,19 +339,7 @@ function Connections({state, act, t, locale, busy}: Props) {
       </div>
       {result && <p role="status" className="note">{result}</p>}
     </Panel>
-    <Panel title={t('Claude Code project hooks', 'Claude Code 项目 Hooks')} extra={<Pill tone={state.claudeListener ? 'positive' : ''}>
-      {state.claudeListener ? t('Receipt verified', '已收到事件') : state.claudeInstall ?
-        (state.claudeHealthy ? t('Awaiting event', '等待事件') : t('Configuration changed', '配置已变化')) : t('Unconfigured', '未配置')}</Pill>}>
-      <p>{t('Add local project hooks for Claude Code file reads, edit scope, and operation receipts. Review them in Claude Code with /hooks.',
-        '为 Claude Code 添加本地项目 Hooks，监督文件读取、编辑范围和操作回执。请在 Claude Code 中用 /hooks 审核。')}</p>
-      {state.claudeInstall && <p className="path">{state.claudeInstall.path}</p>}
-      {state.claudeListener && <p>{state.claudeListener.event} · {when(state.claudeListener.at, locale)}</p>}
-      <div className="actions">{state.claudeInstall ?
-        <button className="secondary" disabled={busy} onClick={() => void act('claudeRemove', undefined, t('Claude Code hooks removed.', '已移除 Claude Code Hooks。'))}>
-          {t('Remove Claude hooks', '移除 Claude Hooks')}</button> :
-        <button className="secondary" disabled={busy || !state.policy.root} onClick={() => void act('claudeInstall', undefined, t('Claude Code hooks merged.', '已合并 Claude Code Hooks。'))}>
-          {t('Install Claude hooks', '安装 Claude Hooks')}</button>}</div>
-    </Panel>
+    <OtherAgents state={state} act={act} t={t} locale={locale} busy={busy} setup/>
     <Panel title={t('Limited compatibility', '有限兼容')} extra={<Pill>{t('Read-only', '只读')}</Pill>}>
       <p>{t('Watch new event metadata in a local Codex JSONL log you select. File monitoring is available in Workspace.', '增量读取你选定的本地 Codex JSONL 日志事件元数据。文件监控在工作区页面开启。')}</p>
       {state.log.path && <p className="path">{state.log.path}</p>}
@@ -509,6 +546,78 @@ function Protection({state, act, t, busy}: Props) {
   </form>;
 }
 
+type Client = 'claude-code' | 'antigravity';
+type ClientAnswer = {answer: string; models: string[]; total: number | null; cached: number | null; output: number | null; usd: number | null};
+
+function AskAgent(props: Props) {
+  const {t, act, locale, busy} = props;
+  const [agent, setAgent] = useState<Client | 'codex'>('codex');
+  const [info, setInfo] = useState<{found: boolean; signIn?: boolean; models: string[]}>();
+  const [model, setModel] = useState('auto');
+  const [text, setText] = useState('');
+  const [answer, setAnswer] = useState<ClientAnswer>();
+  const [sending, setSending] = useState(false);
+  const selected = agent === 'codex' || !info ? '' : model === 'auto' ? clientModel(agent, text, info.models) : model;
+  const claude = agent === 'claude-code';
+  const name = claude ? 'Claude Code' : 'Antigravity CLI';
+  async function select(next: Client | 'codex') {
+    setAgent(next);
+    setInfo(undefined);
+    setAnswer(undefined);
+    setText('');
+    setModel('auto');
+    if (next !== 'codex') setInfo(await act('clientInfo', next));
+  }
+  return <div className="stack">
+    <div className="agent-picker" role="group" aria-label={t('Choose agent', '选择助手')}>
+      {(['codex','claude-code','antigravity'] as const).map((id,index) =>
+        <button key={id} className={agent === id ? 'primary' : 'secondary'} aria-pressed={agent === id}
+          disabled={busy || sending || props.state.managed.active} onClick={() => {if (agent !== id) void select(id);}}>
+          {['Codex','Claude Code','Antigravity'][index]}</button>)}
+    </div>
+    {agent === 'codex' ? <Managed {...props}/> : <Panel title={name}>
+      {!info ? <p>{t('Checking the local CLI…', '正在检查本机命令行客户端…')}</p> :
+        !info.found || info.signIn ? <><p>{info.signIn ? t('Open agy in a terminal and sign in, then check again.',
+          '请在终端运行 agy 完成登录，再点击重新检测。') : t('Install and sign in to ', '请安装并登录 ') + name +
+          t(' for direct questions. You can still monitor installed editors from Connections.', ' 后即可提问。监测已有编辑器任务请使用「接入管理」。')}</p>
+          <button className="secondary" disabled={busy} onClick={() => void select(agent)}>{t('Check again', '重新检测')}</button></> :
+        <form className="form-grid" onSubmit={async event => {
+          event.preventDefault();
+          if (sending || busy || !text.trim()) return;
+          setSending(true);
+          setAnswer(undefined);
+          try { setAnswer(await act<ClientAnswer>('askClient', {agent, text, model: selected})); }
+          finally { setSending(false); }
+        }}>
+          <p className="span-all">{claude ? t('One question with tools disabled. Uses your Claude Code account.',
+            '单次提问，关闭工具调用，使用你的 Claude Code 账号。') :
+            t('Runs agy in Plan mode in a temporary folder using your Antigravity account and CLI permissions.',
+              '在临时目录使用 agy 的计划模式，沿用你的 Antigravity 账号和 CLI 权限。')}</p>
+          <label className="span-all">{t('Model', '模型')}<select value={model} disabled={sending} onChange={e => setModel(e.target.value)}>
+            <option value="auto">{t('Auto by task type', '按任务类型自动选择')}</option>
+            <option value="">{t('Client default', '客户端默认')}</option>
+            {info.models.map(id => <option key={id} value={id}>{id}</option>)}
+          </select></label>
+          <label className="span-all">{t('Question', '问题')}<textarea rows={4} disabled={sending} required maxLength={24000}
+            value={text} onChange={e => setText(e.target.value)}/></label>
+          {model === 'auto' && <div className="model-plan span-all">
+            {text.trim() && <strong>{tierLabel(taskTier(text), t)} · {selected || t('Client default', '客户端默认')}<br/></strong>}
+            {claude ? t('Uses Claude model aliases. Availability depends on your account.', '按难度选用 Haiku、Sonnet 或 Opus，实际权限由账号决定。') :
+              t('Uses listed Gemini Flash or Pro models when available. Otherwise uses the CLI default.',
+                '从 agy 返回的列表中匹配 Gemini Flash 或 Pro，找不到时使用客户端默认模型。')}
+          </div>}
+          <div className="actions span-all">{sending ?
+            <button type="button" className="secondary" onClick={() => void act('cancelClient')}>{t('Cancel question', '取消提问')}</button> :
+            <button type="submit" className="primary" disabled={busy || !text.trim()}>{t('Send to ', '发送至 ') + name}</button>}
+            <span className="fine">{t('Uses this provider’s allowance. Codex limits do not apply.', '消耗所选助手额度，Codex 预算规则仅适用于 Codex。')}</span></div>
+        </form>}
+      {answer && <><pre className="agent-output">{answer.answer}</pre>
+        <p>{answer.models.length > 0 && answer.models.join(', ') + ' · '}Token {number(answer.total,locale)} · {t('Cached', '缓存')} {number(answer.cached,locale)} · {t('Output', '输出')} {number(answer.output,locale)}
+          {answer.usd != null && <> · {t('Client estimate', '客户端估算')} {usd(answer.usd)}</>}</p></>}
+    </Panel>}
+  </div>;
+}
+
 function Managed({state, act, t, locale, busy}: Props) {
   const agent = state.managed;
   const [text, setText] = useState('');
@@ -648,11 +757,11 @@ function App() {
     }
   };
   const tabs: {id: View; icon: string; name: string; title: string; subtitle: string}[] = [
-    {id: 'overview', icon: 'home', name: t('Overview', '总览'), title: t('Supervision overview', '监督总览'), subtitle: t('Follow Codex tasks and reported usage on this computer.', '查看本机 Codex 任务进展和已上报的用量。')},
-    {id: 'connections', icon: 'plug', name: t('Connections', '接入管理'), title: t('Codex connections', 'Codex 接入'), subtitle: t('Install official Hooks and check that events arrive.', '安装官方 Hooks 并验证事件接收。')},
+    {id: 'overview', icon: 'home', name: t('Overview', '总览'), title: t('Supervision overview', '监督总览'), subtitle: t('Follow local tasks and reported usage across agents.', '查看各个 AI 助手的本机任务进展和已上报的用量。')},
+    {id: 'connections', icon: 'plug', name: t('Connections', '接入管理'), title: t('Agent connections', '助手接入'), subtitle: t('Install official Hooks and check that events arrive.', '安装官方 Hooks 并验证事件接收。')},
     {id: 'workspace', icon: 'folder', name: t('Workspace', '工作区'), title: t('Workspace checks', '工作区检查'), subtitle: t('Compare new work with your checkpoint and acceptance criteria.', '用检查点和验收标准核对本次变更。')},
     {id: 'policy', icon: 'shield', name: t('Protection', '保护策略'), title: t('Protection rules', '保护策略'), subtitle: t('Set the limits and decide which actions Bgent can take.', '设置阈值并决定 Bgent 可执行的干预。')},
-    {id: 'managed', icon: 'terminal', name: t('Managed Codex', '受管理 Codex'), title: t('Managed Codex', '受管理 Codex'), subtitle: t('Manage Bgent-owned Codex sessions and inspect official usage.', '管理 Bgent 创建的会话并查看官方用量。')},
+    {id: 'managed', icon: 'terminal', name: t('Ask an agent', '智能提问'), title: t('Ask an agent', '智能提问'), subtitle: t('Choose a local client and preview your model.', '选择本机助手，发送前预览模型。')},
     {id: 'activity', icon: 'activity', name: t('Activity', '活动'), title: t('Supervision activity', '监督活动'), subtitle: t('Review retained events, decisions, and their evidence.', '查看已留存的事件、决策和证据。')},
   ];
   const active = tabs.find((tab) => tab.id === view)!;
@@ -682,7 +791,7 @@ function App() {
         {props && view === 'connections' && <Connections {...props}/>}
         {props && view === 'workspace' && <Workspace key={state?.policy.root} {...props}/>}
         {props && view === 'policy' && <Protection key={state?.policy.root + ':' + state?.policy.language} {...props}/>}
-        {props && view === 'managed' && <Managed {...props}/>}
+        {props && <div hidden={view !== 'managed'}><AskAgent {...props}/></div>}
         {props && view === 'activity' && <Panel title={t('Audit log', '审计日志')} extra={<button className="secondary" disabled={pending > 0}
           onClick={() => void act('report', undefined, t('Efficiency report exported.', '已导出效率报告。'))}>{t('Export efficiency report', '导出效率报告')}</button>}>
           <ActivityTable {...props}/></Panel>}

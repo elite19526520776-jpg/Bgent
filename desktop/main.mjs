@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 
 import { AppServer, ManagedCodex } from '../core/app-server.mjs';
+import { clientPath, gravityModels, runClient } from '../core/client-question.mjs';
 import { gitBinary, locate, runCheck, sameWorkspacePath } from '../core/git.mjs';
 import { configureHooks, installationHealthy, makeHandler, supportedEvents } from '../core/hooks-config.mjs';
 import { generateRules, renderRules } from '../core/rules.mjs';
@@ -17,7 +18,7 @@ import { codexResources } from '../core/resources.mjs';
 import { buildCheckpointBrief, buildEfficiencyReport, codexUsage, pricingModel, taskEvidence } from '../core/report.mjs';
 import { pricingModels, pricingSource } from '../core/pricing.mjs';
 import { grantTestException } from '../core/patch-guard.mjs';
-import { CLAUDE_EVENTS, identityField } from '../core/agents.mjs';
+import { ANTIGRAVITY_EVENTS, CLAUDE_EVENTS, identityField, installationKey } from '../core/agents.mjs';
 
 const folder = dirname(fileURLToPath(import.meta.url));
 const entry = pathToFileURL(join(folder, '../dist/index.html')).href;
@@ -27,6 +28,8 @@ const logReader = new LogReader();
 let database;
 let db;
 let managed;
+let clientRequest;
+let gravityCatalog = [];
 let window;
 let tray;
 let quitting = false;
@@ -133,6 +136,8 @@ async function scan(operation, data) {
 }
 
 function configPath(scope, agent) {
+  if (agent === 'claude-code' && scope === 'tasks') return resolve(process.env.CLAUDE_CONFIG_DIR || join(app.getPath('home'), '.claude'), 'settings.json');
+  if (agent === 'antigravity' && scope === 'tasks') return join(app.getPath('home'), '.gemini', 'config', 'hooks.json');
   if (agent === 'codex' && (scope === 'tasks' || scope === 'user')) return join(codeHome, 'hooks.json');
   if (scope !== 'project' || !readPolicy(db).root) throw Error('Choose a project folder first.');
   const root = readPolicy(db).root;
@@ -169,12 +174,14 @@ function currentState() {
     !sameWorkspacePath(dirname(dirname(installed.path)), state.policy.root);
   const healthy = !otherProject && installationHealthy(installed);
   const claudeHealthy = installationHealthy(get(db, 'claude-installation'));
+  const gravityHealthy = installationHealthy(get(db, 'antigravity-installation'));
   const userHooks = installed?.path === join(codeHome, 'hooks.json');
   if (!installed?.tasks) usageCache = undefined;
   return {...state, codexUsage: installed?.tasks ? dashboardUsage(state.tasks) : undefined,
     scanError, otherProject, userHooks, version: app.getVersion(), platform: process.platform, locale: app.getLocale(), cli: codexInfo(), healthy,
     listener: healthy ? state.listener : null, managed: managed.state(),
     claudeHealthy, claudeListener: claudeHealthy ? state.claudeListener : null,
+    gravityHealthy, gravityListener: gravityHealthy ? state.gravityListener : null,
     evidence: taskEvidence(db), log: {path: logReader.path, counts: logReader.counts, error: logReader.error}, resource, busy: scanBusy || verifyBusy,
   };
 }
@@ -184,16 +191,18 @@ async function updateHooks(operation, scope, agent = 'codex') {
   if (configBusy || selecting) throw Error('Finish the current setup first.');
   configBusy = true;
   try {
-    const installationKey = agent === 'claude-code' ? 'claude-installation' : 'installation';
+    const installKey = installationKey(agent);
     const field = identityField(agent);
-    const installed = get(db, installationKey);
+    const installed = get(db, installKey);
     const previousId = readPolicy(db)[field];
     const path = operation === 'remove' ? installed?.path : configPath(scope, agent);
-    const tasks = agent === 'codex' && scope === 'tasks';
-    if (tasks && (scanBusy || verifyBusy || managed.active || managed.connecting)) {
+    const tasks = scope === 'tasks' && operation === 'install';
+    const codexTasks = agent === 'codex' && tasks;
+    const name = agent === 'antigravity' ? 'Antigravity' : 'Claude Code';
+    if (codexTasks && (scanBusy || verifyBusy || managed.active || managed.connecting)) {
       throw Error(t('Finish the active operation first.', '请等待当前操作完成。'));
     }
-    if (tasks && installed?.path === path && installationHealthy(installed)) {
+    if (codexTasks && installed?.path === path && installationHealthy(installed)) {
       const switchMode = await permission(t('Monitor all local Codex tasks?', '切换为监测所有本地 Codex 任务？'),
         t('Keep your existing user hooks. Bgent will record task events locally across projects, stop folder checks and save the current checkpoint. Folder protections will be off.',
           '沿用现有用户级连接，跨项目在本机记录任务事件。停止文件夹检查，保留检查点，并关闭文件夹相关拦截。'),
@@ -206,38 +215,42 @@ async function updateHooks(operation, scope, agent = 'codex') {
     }
     if (!path || (operation === 'install' && !tasks && !readPolicy(db).root)) throw Error('Choose a project folder first.');
     if (operation === 'install' && installed && installed.path !== path) throw Error('Remove the previous Bgent hooks before changing installation scope.');
-    const version = agent === 'codex' ? codexInfo().version : 'Claude Code project hooks';
-    const events = operation === 'install' ? (agent === 'claude-code' ? CLAUDE_EVENTS : supportedEvents(version)) : installed.events;
+    const version = agent === 'codex' ? codexInfo().version : name;
+    const profile = agent === 'antigravity' ? ANTIGRAVITY_EVENTS : agent === 'claude-code' ? CLAUDE_EVENTS : supportedEvents(version);
+    const events = operation === 'install' ? profile : installed.events;
     if (!events.length) throw Error(t('Install or update Codex, then try again.', '请安装或更新 Codex 后重试。'));
     const identity = operation === 'install' ? randomUUID() : previousId;
     const script = app.isPackaged ? join(process.resourcesPath, 'core', 'hook.mjs') : join(folder, '../core/hook.mjs');
     const handler = operation === 'install'
       ? makeHandler(process.execPath, script, database, identity, gitBinary, true, process.platform, agent) : installed.handler;
     const confirmed = await permission(
-      tasks ? t('Monitor local Codex tasks?', '开始监测本机 Codex 任务？') :
+      codexTasks ? t('Monitor local Codex tasks?', '开始监测本机 Codex 任务？') :
+        tasks ? t('Monitor all local ' + name + ' tasks?', '监测本机所有 ' + name + ' 任务？') :
         operation === 'install' ? t('Install Bgent hooks?', '安装 Bgent Hooks？') : t('Remove Bgent hooks?', '移除 Bgent Hooks？'),
-      (tasks ? t('Record local Codex task events across projects, even when the window is closed. Folder checks and blocking will stop. The current checkpoint is saved.\n\n',
-        '跨项目在本机记录 Codex 任务事件，关闭窗口后仍生效。停止文件夹检查和拦截，保留原检查点。\n\n') : '') +
+      (codexTasks ? t('Record local Codex task events across projects, even when the window is closed. Folder checks and blocking will stop. The current checkpoint is saved.\n\n',
+        '跨项目在本机记录 Codex 任务事件，关闭窗口后仍生效。停止文件夹检查和拦截，保留原检查点。\n\n') :
+        tasks ? t('Record task metadata across projects, even when Bgent is closed. Prompts are classified locally and discarded. These hooks only observe.\n\n',
+          '跨项目记录任务元数据，关闭窗口后仍生效。提示词仅用于本地分类，不保存原文。此连接仅观察。\n\n') : '') +
       path + '\n\n' + t('Bgent backs up the existing file before merging changes.', '修改前会备份已有文件。'),
-      tasks ? t('Connect Codex', '连接 Codex') : operation === 'install' ? t('Install hooks', '安装 Hooks') : t('Remove hooks', '移除 Hooks'));
+      codexTasks ? t('Connect Codex', '连接 Codex') : operation === 'install' ? t('Install hooks', '安装 Hooks') : t('Remove hooks', '移除 Hooks'));
     if (!confirmed) return false;
     // Preserve unsupported events and other hook handlers when changing the installed event profile.
     const oldEvents = installed?.events ?? [];
     const previous = installed?.handler;
     const removedEvents = operation === 'install' ? oldEvents.filter((event) => !events.includes(event)) : [];
-    const result = configureHooks(path, [handler], events, operation, previous, removedEvents);
+    const result = configureHooks(path, [handler], events, operation, previous, removedEvents, agent);
     transaction(db, () => {
       savePolicy(db, {[field]: operation === 'install' ? identity : ''});
       if (previousId) db.prepare('DELETE FROM kv WHERE key=?').run('hook-seen-' + previousId);
-      put(db, installationKey, operation === 'install' ? {path, handler, events, version, tasks, backup: result.backup} : null);
-      if (tasks) useTaskMonitor(db);
+      put(db, installKey, operation === 'install' ? {agent, path, handler, events, version, tasks, backup: result.backup} : null);
+      if (codexTasks) useTaskMonitor(db);
+      put(db, agent + '-tasks', []);
       if (agent === 'codex') {
-        put(db, 'codex-tasks', []);
         put(db, 'hook-usage', null);
       }
       logEvent(db, {event: 'hooks', code: operation === 'install' ? 'installed' : 'removed', details: {agent, events: events.length}});
     });
-    if (tasks) { managed.disconnect(); scanError = ''; }
+    if (codexTasks) { managed.disconnect(); scanError = ''; }
     return true;
   } finally {
     configBusy = false;
@@ -250,6 +263,39 @@ const preferenceKeys = new Set(['mode', 'paused', 'authorizeRepeat', 'authorizeR
 
 const commands = {
   status: currentState,
+  clientInfo: async agent => {
+    const path = clientPath(agent);
+    if (!path) return {found: false, models: []};
+    if (agent === 'claude-code') return {found: true, models: ['haiku', 'sonnet', 'opus']};
+    try { gravityCatalog = await gravityModels(path); }
+    catch (error) {
+      gravityCatalog = [];
+      if (/please sign in|authentication required/i.test(error.stderr)) return {found: true, signIn: true, models: []};
+    }
+    return {found: true, models: gravityCatalog};
+  },
+  askClient: async ({agent, model, text}) => {
+    const path = clientPath(agent);
+    if (!path) throw Error(t('CLI unavailable. Install it and sign in first.', '未检测到命令行客户端，请先安装并登录。'));
+    if (clientRequest) throw Error(t('Finish the current question first.', '请先等待当前提问结束。'));
+    const options = agent === 'claude-code' ? ['haiku','sonnet','opus'] : gravityCatalog;
+    if (model !== '' && !options.includes(model)) throw Error(t('Refresh the model list.', '请刷新模型列表。'));
+    clientRequest = new AbortController();
+    try {
+      const result = await runClient(path, agent, model, text, clientRequest.signal);
+      if (!readPolicy(db).paused) {
+        const {total, cached, output, usd} = result;
+        logEvent(db, {source: 'client', event: 'question', details: {agent, total, cached, output, usd}});
+      }
+      return result;
+    } catch (error) {
+      if (error.message === 'cancelled') throw Error(t('Question cancelled.', '已取消提问。'));
+      if (error.message === 'timeout') throw Error(t('The client timed out.', '命令行客户端响应超时。'));
+      throw Error(t('No successful response. Check CLI sign-in, model access and CLI version.',
+        '未收到成功回执，请检查命令行客户端登录状态、模型权限及版本。'));
+    } finally { clientRequest = undefined; }
+  },
+  cancelClient: () => clientRequest?.abort(),
   pricingModel: model => {
     if (model !== '' && !pricingModels.includes(model)) throw Error(t('Unsupported pricing model.', '暂不支持该模型的换算。'));
     put(db, 'pricing-model', model);
@@ -404,6 +450,9 @@ const commands = {
   hookInstall: (scope) => updateHooks('install', scope),
   hookRemove: () => updateHooks('remove'),
   claudeInstall: () => updateHooks('install', 'project', 'claude-code'),
+  claudeMonitor: () => updateHooks('install', 'tasks', 'claude-code'),
+  gravityMonitor: () => updateHooks('install', 'tasks', 'antigravity'),
+  gravityRemove: () => updateHooks('remove', 'tasks', 'antigravity'),
   claudeRemove: () => updateHooks('remove', 'project', 'claude-code'),
   hookProbe: async () => {
     const info = codexInfo();
@@ -539,6 +588,7 @@ if (!app.requestSingleInstanceLock()) {
   app.on('activate', () => { if (db) openWindow(); });
   app.on('window-all-closed', () => { if (!tray) app.quit(); });
   app.on('before-quit', () => {
+    clientRequest?.abort();
     quitting = true;
     clearInterval(interval);
     void managed?.disconnect();

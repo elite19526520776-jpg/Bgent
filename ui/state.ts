@@ -37,7 +37,9 @@ export type State = {
   codexUsage?: {pricing: {fallback: string; models: string[]; date: string}; today: ReceiptUsage; turns: Record<string, {
     usage: ReceiptUsage; end: {event: 'Stop' | 'Interrupt'; at: number} | null;
   }>};
-  claudeInstall: {path: string; backup: string | null; events: string[]} | null;
+  claudeInstall: State['install']; gravityInstall: State['install'];
+  claudeTasks: State['tasks']; gravityTasks: State['tasks'];
+  gravityHealthy: boolean; gravityListener: State['listener'];
   claudeHealthy: boolean; claudeListener: {at: number; event: string} | null;
   watch: boolean; scanError: string; otherProject: boolean; userHooks: boolean; savedFolder: string;
   checkpoint: {at: number; root: string; kind: 'folder' | 'git'; goal: string; criteria: string; dirty: string[]; count: number; partial: boolean;

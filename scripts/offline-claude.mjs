@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { CLAUDE_EVENTS } from '../core/agents.mjs';
+import { runClient } from '../core/client-question.mjs';
 import { configureHooks, makeHandler } from '../core/hooks-config.mjs';
 import { git, gitBinary, locate } from '../core/git.mjs';
 import { openStore, put, savePolicy, snapshot } from '../core/store.mjs';
@@ -82,6 +83,14 @@ try {
   assert.ok(rows.some((row) => row.code === 'blocked-scope'),
     'No scope denial. Events: ' + rows.map((row) => row.event + ':' + row.code).join(', '));
   assert.equal(readFileSync(protectedFile, 'utf8'), 'preserve this fixture\n');
+  const userSettings = join(home, 'settings.json');
+  configureHooks(userSettings, [handler], CLAUDE_EVENTS, 'install');
+  put(db, 'claude-installation', {path: userSettings, handler, events: CLAUDE_EVENTS, tasks: true});
+  const question = await runClient(cli, 'claude-code', 'haiku', 'Reply in a sentence.', new AbortController().signal, env);
+  assert.match(question.answer, /Local Claude fixture complete/);
+  assert.equal(requests, 4);
+  assert.equal(question.output, 4);
+  assert.equal(snapshot(db).claudeTasks[0]?.event, 'Stop');
   console.log(JSON.stringify({transport: 'installed Claude Code with local fixture', modelRequests: requests, cloudModelRequests: 0,
     received: [...new Set(rows.map((row) => row.event))], scopeDenials: rows.filter((row) => row.code === 'blocked-scope').length}));
 } finally {

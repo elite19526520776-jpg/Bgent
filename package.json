@@ -1,7 +1,7 @@
 {
   "name": "bgent",
-  "version": "0.2.9",
-  "description": "Budget Guard Agent — local supervision for Codex",
+  "version": "0.3.0",
+  "description": "Budget Guard Agent — local supervision for Codex, Claude Code and Antigravity",
   "author": "Bgent contributors",
   "license": "MIT",
   "private": true,
